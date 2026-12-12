@@ -1,0 +1,6 @@
+.modwork/
+dist/
+*.apk
+*.keystore
+*.jks
+local.properties

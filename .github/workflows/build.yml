@@ -1,0 +1,46 @@
+name: Compile-check mod dex
+
+# CI only verifies the injected room code compiles to dex.
+# Final APK assembly needs the user's own com.facebook.aura base.apk from
+# their device (never committed), see README.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install SDK packages
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort | tail -1)"
+          echo "sdkmanager=$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+      - name: Compile mod sources to dex
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          JAR=$(ls "$ANDROID_HOME"/platforms/android-34/android.jar)
+          D8=$(find "$ANDROID_HOME/build-tools" -name d8 -type f | sort -Vr | head -1)
+          mkdir -p build/classes build/dex
+          find mod-src -name '*.java' > build/sources.txt
+          javac --release 17 -nowarn -cp "$JAR" -d build/classes @build/sources.txt
+          find build/classes -name '*.class' > build/classlist.txt
+          "$D8" --min-api 29 --lib "$JAR" --output build/dex @build/classlist.txt
+          ls -lh build/dex/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: classes7-dex
+          path: build/dex/classes.dex
