@@ -80,11 +80,8 @@ public class ModInitProvider extends ContentProvider {
                 int m = Ui.dp(a, 14);
                 lp.setMargins(m, m, m, Ui.dp(a, 108));
                 pill.setLayoutParams(lp);
-                pill.setOnClickListener(v -> {
-                    try {
-                        a.startActivity(new Intent(a, ModMainActivity.class));
-                    } catch (Throwable ignored) { }
-                });
+                pill.setOnClickListener(v -> tryNavigate(a, a,
+                        MuseRoomScreenKey.INSTANCE, "Muse Room"));
                 pill.setOnLongClickListener(v -> {
                     showPillMenu(a, pill);
                     return true;
@@ -105,8 +102,7 @@ public class ModInitProvider extends ContentProvider {
                     .setItems(items, (d, w) -> {
                         switch (w) {
                             case 0:
-                                try { a.startActivity(new Intent(a, ModMainActivity.class)); }
-                                catch (Throwable ignored) { }
+                                tryNavigate(a, a, MuseRoomScreenKey.INSTANCE, "Muse Room");
                                 break;
                             case 1:
                                 tryNavigate(a, "com.facebook.aura.navigation.key.AuraInternalSettingsScreenKey",
@@ -125,12 +121,15 @@ public class ModInitProvider extends ContentProvider {
         }
 
         private void tryNavigate(Activity a, String keyFqcn, String label) {
+            tryNavigate(a, a, instantiateKey(keyFqcn), label);
+        }
+
+        private void tryNavigate(Activity a, Object target, Object key, String label) {
             String result;
             try {
-                Object key = instantiateKey(keyFqcn);
                 if (key == null) {
                     result = label + ": key tidak ketemu";
-                } else if (tryNavigateOn(a, a, key)) {
+                } else if (tryNavigateOn(a, target, key)) {
                     result = label + " dibuka";
                 } else {
                     result = label + ": nav controller tidak ketemu di activity";

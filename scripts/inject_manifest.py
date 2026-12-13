@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Inject mod activities (incl. second LAUNCHER 'Muse Room') into decoded manifest."""
+"""Inject mod components into decoded manifest (no second launcher —
+Muse Room lives inside Muse's own Compose nav graph)."""
 import re
 import sys
 
@@ -8,12 +9,7 @@ text = open(path, encoding="utf-8").read()
 
 BLOCK = """
         <!-- Muse Room mod injections -->
-        <activity android:name="com.facebook.aura.mod.ModMainActivity" android:exported="true" android:label="Muse Room">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+        <activity android:name="com.facebook.aura.mod.ModMainActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.TargetActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.ModAgentActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.ModRoomListActivity" android:exported="false" />
