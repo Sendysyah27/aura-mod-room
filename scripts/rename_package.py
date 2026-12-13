@@ -20,8 +20,8 @@ orig = text
 text, n1 = re.subn(r'package="com\.facebook\.aura"', f'package="{newpkg}"', text)
 text, n2 = re.subn(r'(android:authorities=")com\.facebook\.aura(?=[.")])', r"\g<1>" + newpkg, text)
 text, n3 = re.subn(
-    r'((?:android:(?:name|permission)=")com\.facebook\.aura\.)(?=permission\.|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION)',
-    r"\g<1>".replace("com.facebook.aura.", newpkg + "."), text)
+    r'((?:android:(?:name|permission)="))com\.facebook\.aura\.(?=permission\.|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION)',
+    r"\g<1>" + newpkg + ".", text)
 
 open(path, "w", encoding="utf-8").write(text)
 print(f"renamed package -> {newpkg}: attr={n1} authorities={n2} permissions={n3}")
