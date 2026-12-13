@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Inject mod activities (incl. second LAUNCHER 'Muse Room') into decoded manifest."""
+import re
 import sys
 
 path = sys.argv[1]
@@ -18,6 +19,13 @@ BLOCK = """
         <activity android:name="com.facebook.aura.mod.ModRoomListActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.ModRoomActivity" android:exported="false" />
 """
+
+# aapt2 turns these (even empty) into isSplitRequired=true in the binary
+# manifest, which makes PackageManager reject the standalone APK as
+# "isn't compatible" (treated as a split bundle needing its splits).
+for attr in ("android:requiredSplitTypes", "android:splitTypes", "android:isSplitRequired"):
+    text = re.sub(r'\s+' + re.escape(attr) + r'="[^"]*"', "", text)
+print("stripped split attributes")
 
 if "com.facebook.aura.mod.ModMainActivity" not in text:
     if "</application>" not in text:
