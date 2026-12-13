@@ -15,6 +15,10 @@ Yang dipatch di dex asli:
 - **Nav registry**: key `0x7f` → `MuseRoomEntryProvider` (`X/801.A0Z` + `A0n`), jadi Muse Room jadi destination di graph navigasi Compose Muse
 - **Subscription name gate**: `NeedsName` langsung `onNavigate` (lewati hold dialog)
 - Permission auto-approve room-scoped via `HatchAgentPermissionsRepository.decideApproval`
+  + toggle **Always Allow konektor** di menu pill: memilih opsi `alwaysScope`
+  (grant permanen) ketimbang one-time saat kartu permission konektor muncul di room.
+  Toggle disimpan di prefs `aura_mod_prefs / always_allow`. Ini mengubah keputusan
+  approval Muse, bukan izin runtime Android (tetap dari Settings → Permissions).
 - Internal Settings / MC Debug dibuka lewat menu panjang pill *Muse Room* di layar utama Muse native
 - Worker lintas-clone + auto-approve + pill in-app (lihat sebelumnya)
 
