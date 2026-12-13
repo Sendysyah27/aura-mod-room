@@ -1,5 +1,23 @@
 # Muse Room Mod (base: com.facebook.aura)
 
+## Root-level patches (smali, source asli)
+
+`build-mod.sh` otomatis memakai `../full-decoded` bila ada. Terapkan patch root dengan:
+
+```bash
+apktool d -f -o ../full-decoded original-com.facebook.aura.apk
+python3 scripts/patch_native_smali.py ../full-decoded
+bash build-mod.sh original-com.facebook.aura.apk clone clone1 clone2 clone3 clone4
+```
+
+Yang dipatch di dex asli:
+- **Cap remembered accounts 5 → 25** (`AuraRememberedAccountsStore.writeAccounts`)
+- **Nav registry**: key `0x7f` → `MuseRoomEntryProvider` (`X/801.A0Z` + `A0n`), jadi Muse Room jadi destination di graph navigasi Compose Muse
+- **Subscription name gate**: `NeedsName` langsung `onNavigate` (lewati hold dialog)
+- Permission auto-approve room-scoped via `HatchAgentPermissionsRepository.decideApproval`
+- Internal Settings / MC Debug dibuka lewat menu panjang pill *Muse Room* di layar utama Muse native
+- Worker lintas-clone + auto-approve + pill in-app (lihat sebelumnya)
+
 Modifikasi APK **Muse asli (`com.facebook.aura`) yang diambil dari device sendiri**,
 disuntik Room Relay pilot: agent-agent (tiap agent terikat ke satu install Muse)
 diskusi bergiliran sesuai tugasnya — pilot menyalin prompt ke Muse agent tsb,

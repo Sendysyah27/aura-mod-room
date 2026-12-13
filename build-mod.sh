@@ -37,14 +37,28 @@ echo "BASE=$BASE_APK VARIANTS=${VARIANTS[*]}"
 WORK="$SCRIPT_DIR/.modwork"
 mkdir -p "$WORK" dist
 
-# 1) Template: decode resources+manifest once (smali stays raw in dex files).
-TEMPLATE="$WORK/template"
-if [ ! -d "$TEMPLATE/res" ]; then
-  echo "Decoding base (no-src)..."
-  rm -rf "$TEMPLATE"
-  apktool d -s -f -o "$TEMPLATE" "$BASE_APK" >/dev/null
-  python3 scripts/fix_resources.py "$TEMPLATE"
-  rm -rf "$TEMPLATE/build"
+# 1) Base tree. When a patched full decode exists (cap/nav smali patches),
+# use it; otherwise fall back to the no-src template decode.
+FULLDIR="${FULL_DECODE:-$SCRIPT_DIR/../full-decoded}"
+if [ -d "$FULLDIR/smali" ] && [ -f "$FULLDIR/AndroidManifest.xml" ]; then
+  TEMPLATE="$WORK/full-base"
+  if [ ! -d "$TEMPLATE/res" ]; then
+    echo "Using patched full-decode: $FULLDIR"
+    rm -rf "$TEMPLATE"
+    cp -a "$FULLDIR" "$TEMPLATE"
+    python3 scripts/fix_resources.py "$TEMPLATE" >/dev/null
+    python3 scripts/inject_manifest.py "$TEMPLATE/AndroidManifest.xml" >/dev/null
+    rm -rf "$TEMPLATE/build"
+  fi
+else
+  TEMPLATE="$WORK/template"
+  if [ ! -d "$TEMPLATE/res" ]; then
+    echo "Decoding base (no-src)..."
+    rm -rf "$TEMPLATE"
+    apktool d -s -f -o "$TEMPLATE" "$BASE_APK" >/dev/null
+    python3 scripts/fix_resources.py "$TEMPLATE" >/dev/null
+    rm -rf "$TEMPLATE/build"
+  fi
 fi
 
 # 2) Compile mod sources -> classes7.dex
@@ -52,7 +66,21 @@ echo "Compiling mod dex..."
 rm -rf "$WORK/modclasses" "$WORK/moddex"; mkdir -p "$WORK/modclasses" "$WORK/moddex"
 find mod-src -name '*.java' > "$WORK/mod-sources.txt"
 javac --release 17 -nowarn -cp "$ANDROID_JAR" -d "$WORK/modclasses" @"$WORK/mod-sources.txt"
-find "$WORK/modclasses" -name '*.class' > "$WORK/mod-classlist.txt"
+# Compile-time stubs (X/*, com/facebook/aura/navigation/*) are only needed by
+# javac: the real classes live in the app's own dexes. Excluding them keeps
+# classes7.dex free of duplicate class definitions.
+python3 - "$WORK" <<'PY'
+import pathlib, sys
+w = pathlib.Path(sys.argv[1])
+out = []
+for p in (w / 'modclasses').rglob('*.class'):
+    rel = p.relative_to(w / 'modclasses').as_posix()
+    if rel.startswith('X/') or rel.startswith('com/facebook/aura/navigation/'):
+        continue
+    out.append(str(p))
+(w / 'mod-classlist.txt').write_text('\n'.join(out) + '\n')
+print(f'd8 inputs: {len(out)} classes (stubs excluded)')
+PY
 "$BT/d8" --min-api 29 --lib "$ANDROID_JAR" --output "$WORK/moddex" @"$WORK/mod-classlist.txt"
 [ -f "$WORK/moddex/classes.dex" ] || { echo "d8 produced no classes.dex"; exit 1; }
 
@@ -74,11 +102,13 @@ for VAR in "${VARIANTS[@]}"; do
   echo "=== Variant $PKG -> dist/$OUTNAME.apk ==="
   rm -rf "$VW"; cp -r "$TEMPLATE" "$VW"
   cp "$WORK/moddex/classes.dex" "$VW/classes7.dex"
-  python3 scripts/inject_manifest.py "$VW/AndroidManifest.xml" >/dev/null
+  if [ ! -d "$FULLDIR/smali" ] || [ ! -d "$TEMPLATE/smali" ]; then
+    python3 scripts/inject_manifest.py "$VW/AndroidManifest.xml" >/dev/null
+  fi
   if [ "$PKG" != "com.facebook.aura" ]; then
     python3 scripts/rename_package.py "$VW/AndroidManifest.xml" "$PKG"
   fi
-  if ! apktool b "$VW" -o "$WORK/$OUTNAME-unsigned.apk" >"$WORK/apktool-$OUTNAME.log" 2>&1; then
+  if ! apktool -JXmx2048M b "$VW" -o "$WORK/$OUTNAME-unsigned.apk" >"$WORK/apktool-$OUTNAME.log" 2>&1; then
     echo "apktool build FAILED for $VAR:"; tail -20 "$WORK/apktool-$OUTNAME.log"; exit 1
   fi
   # NOTE: $SDK/build-tools/zipalign on this machine is a no-op shim (copies only);
