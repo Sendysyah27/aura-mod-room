@@ -2,15 +2,20 @@ package com.facebook.aura.mod;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -37,6 +42,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.Set;
 
 /**
@@ -87,6 +95,9 @@ public class ModRoomActivity extends Activity {
     private volatile boolean nativeSending = false;
     private final Set<String> ownRequestIds = Collections.synchronizedSet(new HashSet<>());
     private volatile long lastPilotSeq = -1;
+
+    private static final int REQ_WORKER = 77;
+    private final BroadcastReceiver workerReceiver = new WorkerReceiver();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -150,6 +161,14 @@ public class ModRoomActivity extends Activity {
 
         root.addView(buildComposer());
         setContentView(root);
+        try {
+            IntentFilter wf = new IntentFilter(WorkerActivity.ACTION_RESULT);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(workerReceiver, wf, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(workerReceiver, wf);
+            }
+        } catch (Throwable ignored) { }
         refresh();
         if (getIntent().getBooleanExtra(EXTRA_OPEN_NATIVE, false) && engineNative) {
             mainHandler.postDelayed(this::startNativeLoop, 700);
@@ -180,16 +199,19 @@ public class ModRoomActivity extends Activity {
         back.setOnClickListener(v -> finish());
         pill.addView(back);
 
+        stackBox = new LinearLayout(this);
+        stackBox.setGravity(Gravity.CENTER_VERTICAL);
+        stackBox.setOnClickListener(v -> showMembersDialog());
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.setMargins(Ui.dp(this, 4), 0, Ui.dp(this, 10), 0);
+        stackBox.setLayoutParams(stLp);
+        pill.addView(stackBox);
+
         LinearLayout center = new LinearLayout(this);
         center.setOrientation(LinearLayout.VERTICAL);
-        center.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         center.setLayoutParams(cLp);
-
-        stackBox = new LinearLayout(this);
-        stackBox.setGravity(Gravity.CENTER);
-        stackBox.setOnClickListener(v -> showMembersDialog());
-        center.addView(stackBox);
 
         memberCountView = new TextView(this);
         memberCountView.setTextColor(Ui.TEXT);
@@ -705,8 +727,7 @@ public class ModRoomActivity extends Activity {
                 postStatus((concluding ? "Moderator " : "") + speaker.name + " sedang mengetik…");
                 nativeSending = true;
                 mainHandler.post(this::refresh);
-                HatchBridge.Result res = HatchBridge.sendAndWait(
-                        getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped);
+                HatchBridge.Result res = sendTurn(speaker, text, hidden);
                 nativeSending = false;
                 if (res.requestId != null) ownRequestIds.add(res.requestId);
                 if (nativeStopped) break;
@@ -744,6 +765,62 @@ public class ModRoomActivity extends Activity {
             nativeSending = false;
             mainHandler.post(this::refresh);
         }
+    }
+
+    /** Routes one turn: direct bridge for this host clone, WorkerActivity for other clones. */
+    private HatchBridge.Result sendTurn(ModStore.Agent agent, String text, String hidden) {
+        ModStore.Target tgt = store.target(agent.targetIdx);
+        String pkg = tgt == null ? "" : tgt.pkg;
+        if (pkg.isEmpty() || pkg.equals(getPackageName())) {
+            return HatchBridge.sendAndWait(
+                    getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped);
+        }
+        HatchBridge.Result out = new HatchBridge.Result();
+        WorkerReceiver.expectedToken = UUID.randomUUID().toString();
+        WorkerReceiver.reply = null;
+        WorkerReceiver.error = null;
+        WorkerReceiver.latch = new CountDownLatch(1);
+        Intent i = new Intent();
+        i.setComponent(new ComponentName(pkg, "com.facebook.aura.mod.WorkerActivity"));
+        i.putExtra(WorkerActivity.EXTRA_TEXT, text);
+        i.putExtra(WorkerActivity.EXTRA_HIDDEN, hidden);
+        i.putExtra(WorkerActivity.EXTRA_AGENT, agent.name);
+        i.putExtra(WorkerActivity.EXTRA_HOST_PKG, getPackageName());
+        i.putExtra(WorkerActivity.EXTRA_TOKEN, WorkerReceiver.expectedToken);
+        try {
+            startActivityForResult(i, REQ_WORKER);
+        } catch (Exception e) {
+            out.error = "WorkerActivity tidak bisa dibuka di " + pkg + " (" + e.getMessage()
+                    + ") — install varian mod terbaru di target itu, atau pakai Relay.";
+            return out;
+        }
+        try {
+            if (!WorkerReceiver.latch.await(185, TimeUnit.SECONDS)) {
+                out.error = "Worker di " + pkg + " timeout (185 detik)";
+                return out;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            out.error = "terinterupsi";
+            return out;
+        }
+        out.reply = WorkerReceiver.reply;
+        out.error = WorkerReceiver.error;
+        return out;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_WORKER) return;
+        if (resultCode == RESULT_OK && data != null) {
+            WorkerReceiver.reply = data.getStringExtra(WorkerActivity.EXTRA_REPLY);
+        } else {
+            WorkerReceiver.error = data != null ? data.getStringExtra(WorkerActivity.EXTRA_ERROR) : null;
+            if (WorkerReceiver.error == null) WorkerReceiver.error = "worker gagal tanpa pesan";
+        }
+        CountDownLatch l = WorkerReceiver.latch;
+        if (l != null) l.countDown();
     }
 
     private void sleepPoll() {
@@ -1094,6 +1171,7 @@ public class ModRoomActivity extends Activity {
     @Override
     protected void onDestroy() {
         nativeStopped = true;
+        try { unregisterReceiver(workerReceiver); } catch (Throwable ignored) { }
         if (store != null) store.closeQuietly();
         super.onDestroy();
     }

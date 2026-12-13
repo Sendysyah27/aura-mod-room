@@ -13,15 +13,17 @@ import java.util.List;
 public class ModStore extends SQLiteOpenHelper {
 
     public static final int MAX_TARGETS = 5;
+    // Original package (com.facebook.aura) is intentionally excluded:
+    // the native bridge only exists inside modded clones.
     public static final String[] DEFAULT_PKGS = {
-            "com.facebook.aura",        // Muse asli
-            "com.facebook.aura.clone",  // varian host mod ini
+            "com.facebook.aura.clone",
             "com.facebook.aura.clone1",
             "com.facebook.aura.clone2",
             "com.facebook.aura.clone3",
+            "com.facebook.aura.clone4",
     };
     public static final String[] DEFAULT_LABELS = {
-            "Muse asli", "Muse clone (host)", "Muse clone 1", "Muse clone 2", "Muse clone 3",
+            "Muse clone (host)", "Muse clone 1", "Muse clone 2", "Muse clone 3", "Muse clone 4",
     };
 
     public static class Target {
@@ -63,7 +65,7 @@ public class ModStore extends SQLiteOpenHelper {
     }
 
     public ModStore(Context ctx) {
-        super(ctx, "aura_mod_room.db", null, 1);
+        super(ctx, "aura_mod_room.db", null, 2);
     }
 
     @Override
@@ -89,7 +91,20 @@ public class ModStore extends SQLiteOpenHelper {
     }
 
     @Override
-    public void onUpgrade(SQLiteDatabase db, int oldV, int newV) { /* v1 */ }
+    public void onUpgrade(SQLiteDatabase db, int oldV, int newV) {
+        if (oldV < 2) {
+            // Drop the original Muse package from targets; shift clone slots up by prefix remap.
+            // Positions (idx) are preserved: old1 orig->clone, old2 clone->clone1, ... old5 clone3->clone4.
+            db.execSQL("UPDATE targets SET pkg='__old_' || pkg");
+            db.execSQL("UPDATE targets SET pkg=CASE pkg"
+                    + " WHEN '__old_com.facebook.aura' THEN 'com.facebook.aura.clone'"
+                    + " WHEN '__old_com.facebook.aura.clone' THEN 'com.facebook.aura.clone1'"
+                    + " WHEN '__old_com.facebook.aura.clone1' THEN 'com.facebook.aura.clone2'"
+                    + " WHEN '__old_com.facebook.aura.clone2' THEN 'com.facebook.aura.clone3'"
+                    + " WHEN '__old_com.facebook.aura.clone3' THEN 'com.facebook.aura.clone4'"
+                    + " ELSE pkg END");
+        }
+    }
 
     // ---- targets ----
 
