@@ -26,6 +26,12 @@ public final class HatchBridge {
     public static final class Result {
         public String reply = null;
         public String error = null;
+        public String requestId = null;
+    }
+
+    public static final class PilotMsg {
+        public long seq;
+        public String text = "";
     }
 
     private static Object cachedUserSession;
@@ -168,6 +174,46 @@ public final class HatchBridge {
         }
     }
 
+    /** Max seq among USER messages currently in the primary Hatch session (-1 on error). */
+    public static long maxUserSeq(Context ctx) {
+        try {
+            Object repo = repository(ctx);
+            long max = -1;
+            for (Object m : stateMessages(conversationState(repo))) {
+                if ("USER".equals(roleOf(m))) max = Math.max(max, seqOf(m));
+            }
+            return max;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * New pilot-typed USER messages in the native Muse session
+     * (seq > lastSeq, requestId not sent by the orchestrator itself).
+     */
+    public static List<PilotMsg> scanPilotMessages(Context ctx, java.util.Set<String> ownIds, long lastSeq) {
+        List<PilotMsg> out = new ArrayList<>();
+        try {
+            Object repo = repository(ctx);
+            for (Object m : stateMessages(conversationState(repo))) {
+                if (!"USER".equals(roleOf(m))) continue;
+                long s = seqOf(m);
+                if (s < 0 || s <= lastSeq) continue;
+                String req = strField(m, "requestId");
+                if (ownIds != null && ownIds.contains(req)) continue;
+                String text = strField(m, "content").trim();
+                if (text.isEmpty()) continue;
+                PilotMsg pm = new PilotMsg();
+                pm.seq = s;
+                pm.text = text;
+                out.add(pm);
+            }
+        } catch (Exception ignored) { }
+        out.sort((a, b) -> Long.compare(a.seq, b.seq));
+        return out;
+    }
+
     // ---------- send + await reply ----------
 
     private static Object buildSendMessage(String text, String requestId, String hiddenPrompt) throws Exception {
@@ -194,6 +240,7 @@ public final class HatchBridge {
         try {
             Object repo = repository(ctx);
             String requestId = UUID.randomUUID().toString();
+            out.requestId = requestId;
 
             long baselineSeq = -1;
             try {

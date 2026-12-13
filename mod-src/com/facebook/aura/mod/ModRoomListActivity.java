@@ -144,10 +144,11 @@ public class ModRoomListActivity extends Activity {
             card.addView(Ui.dim(this, "Status: " + r.status + " • Mode: " + r.mode
                     + " • Ronde " + r.curRound + "/" + r.maxRounds + " • Anggota: " + store.members(r.id).size()));
             card.addView(Ui.dim(this, r.mainTask));
-            Button open = Ui.primary(this, "Buka Room");
+            Button open = Ui.primary(this, "Buka Room di Muse");
             open.setOnClickListener(v -> {
                 Intent i = new Intent(this, ModRoomActivity.class);
                 i.putExtra(ModRoomActivity.EXTRA_ROOM_ID, r.id);
+                i.putExtra(ModRoomActivity.EXTRA_OPEN_NATIVE, true);
                 startActivity(i);
             });
             card.addView(open);

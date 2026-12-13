@@ -30,11 +30,14 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Group-chat room (Muse Talk style) inside native Muse:
@@ -45,6 +48,7 @@ import java.util.Map;
 public class ModRoomActivity extends Activity {
 
     public static final String EXTRA_ROOM_ID = "room_id";
+    public static final String EXTRA_OPEN_NATIVE = "open_native";
 
     private static final int[] AGENT_COLORS = {
             Color.parseColor("#F472B6"), Color.parseColor("#38BDF8"),
@@ -81,6 +85,8 @@ public class ModRoomActivity extends Activity {
     private volatile boolean nativePaused = false;
     private volatile boolean nativeStopped = false;
     private volatile boolean nativeSending = false;
+    private final Set<String> ownRequestIds = Collections.synchronizedSet(new HashSet<>());
+    private volatile long lastPilotSeq = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -145,6 +151,9 @@ public class ModRoomActivity extends Activity {
         root.addView(buildComposer());
         setContentView(root);
         refresh();
+        if (getIntent().getBooleanExtra(EXTRA_OPEN_NATIVE, false) && engineNative) {
+            mainHandler.postDelayed(this::startNativeLoop, 700);
+        }
     }
 
     private View buildPillHeader() {
@@ -575,11 +584,41 @@ public class ModRoomActivity extends Activity {
         Thread t = new Thread(this::nativeLoop, "native-room-loop");
         t.start();
         postStatus("Loop dimulai (mode " + room.mode + ")...");
+        // The room lives in Muse's own chat: jump straight there.
+        String err = MuseLauncher.openMuse(this, getPackageName());
+        if (err != null) toast("Loop jalan, tapi gagal buka Muse: " + err);
+    }
+
+    /**
+     * Scans the native Muse session for pilot-typed messages.
+     * Returns 0 none, 1 approve/inject, 2 pilot typed SKIP.
+     * Pilot messages are recorded into the room transcript.
+     */
+    private int scanPilots() {
+        int result = 0;
+        try {
+            List<HatchBridge.PilotMsg> fresh = HatchBridge.scanPilotMessages(
+                    getApplicationContext(), ownRequestIds, lastPilotSeq);
+            for (HatchBridge.PilotMsg pm : fresh) {
+                if (pm.seq > lastPilotSeq) lastPilotSeq = pm.seq;
+                reload();
+                if (room == null) break;
+                store.addMessage(roomId, "PILOT", "pilot", pm.text);
+                room.awaitingPilot = 0;
+                room.turnApproved = 1;
+                store.saveRoom(room);
+                result = pm.text.trim().equalsIgnoreCase("SKIP") ? 2 : 1;
+            }
+            if (!fresh.isEmpty()) mainHandler.post(this::refresh);
+        } catch (Throwable ignored) { }
+        return result;
     }
 
     private void nativeLoop() {
         nativeRunning = true;
         nativeSending = false;
+        ownRequestIds.clear();
+        lastPilotSeq = HatchBridge.maxUserSeq(getApplicationContext());
         try {
             while (!nativeStopped) {
                 reload();
@@ -588,14 +627,51 @@ public class ModRoomActivity extends Activity {
                 if (speaker == null) break;
                 boolean concluding = "mod".equals(room.status);
 
+                int scan0 = scanPilots();
+                if (scan0 == 2) {
+                    reload();
+                    ModStore.Agent cur = currentSpeaker();
+                    if (cur != null && !"done".equals(room.status)) {
+                        store.addMessage(roomId, "PILOT", "system",
+                                "Pilot skip giliran " + cur.name + " (via chat Muse).");
+                        if ("mod".equals(room.status)) room.status = "done";
+                        else advance(cur, null);
+                        store.saveRoom(room);
+                    }
+                    mainHandler.post(this::refresh);
+                    continue;
+                }
+                reload();
+                speaker = currentSpeaker();
+                if (speaker == null) break;
+                concluding = "mod".equals(room.status);
+
                 if ("pilot".equals(room.mode) && room.turnApproved == 0) {
-                    postStatus("Menunggu aba-aba untuk " + speaker.name + "...");
+                    postStatus("Menunggu aba-aba untuk " + speaker.name
+                            + " — ketik di chat Muse ini untuk setuju, atau ketik SKIP.");
+                    boolean gateSkipped = false;
                     while (!nativeStopped) {
                         reload();
                         if (room == null || "done".equals(room.status) || room.turnApproved == 1) break;
+                        int sc = scanPilots();
+                        if (sc == 2) { gateSkipped = true; break; }
+                        if (sc == 1) break;
                         sleepPoll();
                     }
                     if (nativeStopped) break;
+                    if (gateSkipped) {
+                        reload();
+                        ModStore.Agent cur = currentSpeaker();
+                        if (cur != null && !"done".equals(room.status)) {
+                            store.addMessage(roomId, "PILOT", "system",
+                                    "Pilot skip giliran " + cur.name + " (via chat Muse).");
+                            if ("mod".equals(room.status)) room.status = "done";
+                            else advance(cur, null);
+                            store.saveRoom(room);
+                        }
+                        mainHandler.post(this::refresh);
+                        continue;
+                    }
                     reload();
                     if (room == null || "done".equals(room.status)) break;
                     speaker = currentSpeaker();
@@ -603,22 +679,27 @@ public class ModRoomActivity extends Activity {
                     concluding = "mod".equals(room.status);
                 }
 
-                while (nativePaused && !nativeStopped) sleepPoll();
+                while (nativePaused && !nativeStopped) {
+                    if (scanPilots() >= 1) nativePaused = false;
+                    sleepPoll();
+                }
                 if (nativeStopped) break;
 
                 String hidden;
                 String text;
                 if (concluding) {
                     hidden = "Anda " + speaker.name + ", moderator room diskusi. Tugas tetapmu: " + speaker.task
-                            + ". Tugas utama room: " + room.mainTask;
-                    text = "Transkrip penuh room:\n" + transcriptTail(12000)
+                            + ". Tugas utama room: " + room.mainTask
+                            + ".\n\nTranskrip penuh room:\n" + transcriptTail(12000)
                             + "\n\nTulis simpulan akhir diskusi: hasil utama, keputusan/kesepakatan, dan langkah berikutnya. Ringkas dan jelas (maks ~4 paragraf).";
+                    text = "@" + speaker.name + " — simpulan akhir room sekarang, ya.";
                 } else {
                     hidden = "Anda adalah " + speaker.name + ", anggota room diskusi multi-agent. Tugas tetapmu: " + speaker.task
                             + ". Tugas utama room (perintah pilot): " + room.mainTask
-                            + ". Balasanmu akan diteruskan ke agent berikutnya. Boleh @mention nama agent lain untuk menyerahkan giliran, atau @pilot bila butuh keputusan pilot.";
-                    text = "Transkrip room sejauh ini:\n" + transcriptTail(6000)
-                            + "\n\nBerikan kontribusi berikutnya sebagai " + speaker.name + " sesuai tugasmu (maks ~3 paragraf, jangan ulangi pesan orang lain).";
+                            + ".\n\nTranskrip room sejauh ini:\n" + transcriptTail(6000)
+                            + "\n\nBalasanmu akan diteruskan ke agent berikutnya. Boleh @mention nama agent lain untuk menyerahkan giliran, atau @pilot bila butuh keputusan pilot.";
+                    text = "@" + speaker.name + " — giliranmu. Tugas utama: " + room.mainTask
+                            + ". Berikan kontribusi berikutnya sesuai tugasmu: " + speaker.task;
                 }
 
                 postStatus((concluding ? "Moderator " : "") + speaker.name + " sedang mengetik…");
@@ -627,6 +708,7 @@ public class ModRoomActivity extends Activity {
                 HatchBridge.Result res = HatchBridge.sendAndWait(
                         getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped);
                 nativeSending = false;
+                if (res.requestId != null) ownRequestIds.add(res.requestId);
                 if (nativeStopped) break;
 
                 if (res.error != null) {
@@ -636,7 +718,10 @@ public class ModRoomActivity extends Activity {
                     nativePaused = true;
                     postStatus("Error pada " + speaker.name + ". Perbaiki lalu tap ▶ Mulai untuk retry.");
                     mainHandler.post(this::refresh);
-                    while (nativePaused && !nativeStopped) sleepPoll();
+                    while (nativePaused && !nativeStopped) {
+                        if (scanPilots() >= 1) nativePaused = false;
+                        sleepPoll();
+                    }
                     continue;
                 }
 
