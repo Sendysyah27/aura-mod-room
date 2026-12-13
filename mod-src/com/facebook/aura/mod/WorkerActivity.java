@@ -26,6 +26,7 @@ public class WorkerActivity extends Activity {
     public static final String EXTRA_TOKEN = "token";
     public static final String EXTRA_REPLY = "reply";
     public static final String EXTRA_ERROR = "error";
+    public static final String EXTRA_AUTO = "auto_approved";
     public static final String ACTION_RESULT = "com.facebook.aura.mod.WORKER_RESULT";
 
     private static final String EXPECTED_SHA256 =
@@ -55,8 +56,8 @@ public class WorkerActivity extends Activity {
         final String hidden = getIntent().getStringExtra(EXTRA_HIDDEN);
         Thread t = new Thread(() -> {
             HatchBridge.Result res = HatchBridge.sendAndWait(
-                    getApplicationContext(), text, hidden, 170_000L, () -> finished);
-            runOnUiThread(() -> finishWith(res.reply, res.error));
+                    getApplicationContext(), text, hidden, 170_000L, () -> finished, true);
+            runOnUiThread(() -> finishWith(res.reply, res.error, res.autoApproved));
         }, "worker-turn");
         t.start();
     }
@@ -85,11 +86,16 @@ public class WorkerActivity extends Activity {
     }
 
     private void finishWith(String reply, String error) {
+        finishWith(reply, error, 0);
+    }
+
+    private void finishWith(String reply, String error, int autoApproved) {
         if (finished) return;
         finished = true;
         Intent result = new Intent();
         result.putExtra(EXTRA_REPLY, reply);
         result.putExtra(EXTRA_ERROR, error);
+        result.putExtra(EXTRA_AUTO, autoApproved);
         String token = getIntent().getStringExtra(EXTRA_TOKEN);
         result.putExtra(EXTRA_TOKEN, token);
         String hostPkg = getIntent().getStringExtra(EXTRA_HOST_PKG);
@@ -99,6 +105,7 @@ public class WorkerActivity extends Activity {
             bc.putExtra(EXTRA_TOKEN, token);
             bc.putExtra(EXTRA_REPLY, reply);
             bc.putExtra(EXTRA_ERROR, error);
+            bc.putExtra(EXTRA_AUTO, autoApproved);
             try { sendBroadcast(bc); } catch (Exception ignored) { }
         }
         setResult(error == null ? RESULT_OK : RESULT_CANCELED, result);

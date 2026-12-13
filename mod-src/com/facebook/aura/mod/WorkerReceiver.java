@@ -13,6 +13,7 @@ public class WorkerReceiver extends BroadcastReceiver {
     public static volatile CountDownLatch latch;
     public static volatile String reply;
     public static volatile String error;
+    public static volatile int autoApproved;
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
@@ -20,6 +21,7 @@ public class WorkerReceiver extends BroadcastReceiver {
         if (tok == null || !tok.equals(expectedToken)) return;
         reply = intent.getStringExtra(WorkerActivity.EXTRA_REPLY);
         error = intent.getStringExtra(WorkerActivity.EXTRA_ERROR);
+        autoApproved = intent.getIntExtra(WorkerActivity.EXTRA_AUTO, 0);
         CountDownLatch l = latch;
         if (l != null) l.countDown();
     }

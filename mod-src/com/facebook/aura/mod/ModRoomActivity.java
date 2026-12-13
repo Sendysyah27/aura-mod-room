@@ -749,6 +749,10 @@ public class ModRoomActivity extends Activity {
                 String reply = res.reply == null ? "" : res.reply.trim();
                 reload();
                 ModStore.Agent spk = speaker;
+                if (res.autoApproved > 0) {
+                    store.addMessage(roomId, "SISTEM", "system",
+                            "Auto-approve room: " + res.autoApproved + " permission agent disetujui otomatis.");
+                }
                 store.addMessage(roomId, spk.name, concluding ? "moderator" : "agent", reply);
                 advance(spk, reply);
                 store.saveRoom(room);
@@ -773,12 +777,13 @@ public class ModRoomActivity extends Activity {
         String pkg = tgt == null ? "" : tgt.pkg;
         if (pkg.isEmpty() || pkg.equals(getPackageName())) {
             return HatchBridge.sendAndWait(
-                    getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped);
+                    getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped, true);
         }
         HatchBridge.Result out = new HatchBridge.Result();
         WorkerReceiver.expectedToken = UUID.randomUUID().toString();
         WorkerReceiver.reply = null;
         WorkerReceiver.error = null;
+        WorkerReceiver.autoApproved = 0;
         WorkerReceiver.latch = new CountDownLatch(1);
         Intent i = new Intent();
         i.setComponent(new ComponentName(pkg, "com.facebook.aura.mod.WorkerActivity"));
@@ -806,6 +811,7 @@ public class ModRoomActivity extends Activity {
         }
         out.reply = WorkerReceiver.reply;
         out.error = WorkerReceiver.error;
+        out.autoApproved = WorkerReceiver.autoApproved;
         return out;
     }
 
@@ -815,6 +821,7 @@ public class ModRoomActivity extends Activity {
         if (requestCode != REQ_WORKER) return;
         if (resultCode == RESULT_OK && data != null) {
             WorkerReceiver.reply = data.getStringExtra(WorkerActivity.EXTRA_REPLY);
+            WorkerReceiver.autoApproved = data.getIntExtra(WorkerActivity.EXTRA_AUTO, 0);
         } else {
             WorkerReceiver.error = data != null ? data.getStringExtra(WorkerActivity.EXTRA_ERROR) : null;
             if (WorkerReceiver.error == null) WorkerReceiver.error = "worker gagal tanpa pesan";

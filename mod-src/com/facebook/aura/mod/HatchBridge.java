@@ -27,6 +27,7 @@ public final class HatchBridge {
         public String reply = null;
         public String error = null;
         public String requestId = null;
+        public int autoApproved = 0;
     }
 
     public static final class PilotMsg {
@@ -36,6 +37,8 @@ public final class HatchBridge {
 
     private static Object cachedUserSession;
     private static Object cachedRepo;
+    private static Object cachedPermRepo;
+    private static Object cachedPermSession;
 
     private HatchBridge() { }
 
@@ -108,13 +111,18 @@ public final class HatchBridge {
 
     // ---------- repository access ----------
 
-    public static synchronized Object repository(Context ctx) throws Exception {
+    private static Object currentUserSession(Context ctx) throws Exception {
         Class<?> storeCls = Class.forName("com.facebook.aura.auth.store.AuraUserSessionStore");
         Object store = storeCls.getField("INSTANCE").get(null);
         Object userSession = call(store, "getCurrentUserSession");
         if (userSession == null) {
             throw new IllegalStateException("Belum ada sesi user — login dulu di Muse clone ini");
         }
+        return userSession;
+    }
+
+    public static synchronized Object repository(Context ctx) throws Exception {
+        Object userSession = currentUserSession(ctx);
         if (userSession == cachedUserSession && cachedRepo != null) return cachedRepo;
 
         Class<?> repoCls = Class.forName("com.facebook.aura.conversation.repo.HatchPrimaryConversationRepository");
@@ -214,6 +222,171 @@ public final class HatchBridge {
         return out;
     }
 
+    // ---------- auto-approve (room scope only) ----------
+
+    private static synchronized Object permissionsRepository(Context ctx) throws Exception {
+        Object userSession = currentUserSession(ctx);
+        if (userSession == cachedPermSession && cachedPermRepo != null) return cachedPermRepo;
+        Class<?> cls = Class.forName("com.facebook.aura.gateway.HatchAgentPermissionsRepository");
+        Object companion = cls.getField("Companion").get(null);
+        Object repo = call(companion, "getInstance", userSession);
+        cachedPermSession = userSession;
+        cachedPermRepo = repo;
+        return repo;
+    }
+
+    private static String primarySessionId(Context ctx) {
+        try {
+            Object userSession = currentUserSession(ctx);
+            Class<?> cls = Class.forName("com.facebook.aura.conversation.repo.HatchPrimarySessionRepository");
+            Object companion = cls.getField("Companion").get(null);
+            Object holder = call(companion, "getInstance", userSession);
+            Object flow = call(holder, "getPrimarySessionId");
+            Object v = call(flow, "getValue");
+            return v == null ? "" : String.valueOf(v);
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static java.util.Set<String> pendingApprovalIds(Context ctx) {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        try {
+            Object repo = permissionsRepository(ctx);
+            Object flow = call(repo, "getPendingApprovals");
+            Object v = call(flow, "getValue");
+            if (v instanceof List) {
+                for (Object a : (List<Object>) v) ids.add(strField(a, "approvalId"));
+            }
+        } catch (Throwable ignored) { }
+        return ids;
+    }
+
+    /** Invokes a Kotlin suspend function reflectively using a proxy Continuation. */
+    private static Object invokeSuspend(Object target, String name, Object... args) throws Exception {
+        Method m = null;
+        for (Method cand : target.getClass().getMethods()) {
+            if (!cand.getName().equals(name)) continue;
+            if (cand.getParameterCount() != args.length + 1) continue;
+            Class<?>[] pts = cand.getParameterTypes();
+            boolean ok = true;
+            for (int i = 0; i < args.length; i++) {
+                Object a = args[i];
+                if (a == null) {
+                    if (pts[i].isPrimitive()) { ok = false; break; }
+                    continue;
+                }
+                if (!wrap(pts[i]).isAssignableFrom(a.getClass())) { ok = false; break; }
+            }
+            if (ok) { m = cand; break; }
+        }
+        if (m == null) throw new NoSuchMethodException(name);
+        Class<?> contType = m.getParameterTypes()[args.length];
+        final Object[] holder = new Object[1];
+        final Throwable[] err = new Throwable[1];
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        java.lang.reflect.InvocationHandler handler = (proxy, method, a) -> {
+            String mn = method.getName();
+            if ("resumeWith".equals(mn)) {
+                Object arg = a != null && a.length > 0 ? a[0] : null;
+                if (arg != null && arg.getClass().getSimpleName().contains("Failure")) {
+                    try {
+                        Field f = arg.getClass().getDeclaredField("exception");
+                        f.setAccessible(true);
+                        err[0] = (Throwable) f.get(arg);
+                    } catch (Throwable e) {
+                        err[0] = e;
+                    }
+                } else {
+                    holder[0] = arg;
+                }
+                latch.countDown();
+                return null;
+            }
+            if ("getContext".equals(mn)) {
+                try {
+                    Class<?> ctxType = method.getReturnType();
+                    Field inst = ctxType.getField("INSTANCE");
+                    return inst.get(null);
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            if ("toString".equals(mn)) return "ModBridgeContinuation";
+            Class<?> rt = method.getReturnType();
+            if (rt == boolean.class) return false;
+            if (rt == int.class) return 0;
+            if (rt == long.class) return 0L;
+            return null;
+        };
+        Object cont = java.lang.reflect.Proxy.newProxyInstance(
+                target.getClass().getClassLoader(), new Class<?>[]{contType}, handler);
+        Object[] full = new Object[args.length + 1];
+        System.arraycopy(args, 0, full, 0, args.length);
+        full[args.length] = cont;
+        Object r = m.invoke(target, full);
+        if (r != null && "COROUTINE_SUSPENDED".equals(String.valueOf(r))) {
+            if (!latch.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                throw new IllegalStateException("suspend timeout");
+            }
+        }
+        if (err[0] != null) {
+            throw err[0] instanceof Exception ? (Exception) err[0] : new RuntimeException(err[0]);
+        }
+        return holder[0] != null ? holder[0] : r;
+    }
+
+    /**
+     * Decides newly-appeared pending approvals that belong to this session's
+     * primary thread, mirroring the UI decision call:
+     * decideApproval(id, option.kind, option.alwaysScope, reason, true, messageRevision, cont)
+     * Prefers an approve option without always-scope (one-time) over a persistent grant.
+     * Returns how many were decided in this call.
+     */
+    private static int tryAutoApproveNew(Context ctx, java.util.Set<String> baselineIds,
+                                         java.util.Set<String> decidedIds) {
+        int n = 0;
+        try {
+            Object repo = permissionsRepository(ctx);
+            Object flow = call(repo, "getPendingApprovals");
+            Object v = call(flow, "getValue");
+            if (!(v instanceof List)) return 0;
+            String primary = primarySessionId(ctx);
+            for (Object ap : (List<Object>) v) {
+                String id = strField(ap, "approvalId");
+                if (id.isEmpty() || baselineIds.contains(id) || decidedIds.contains(id)) continue;
+                String threadId = strField(ap, "threadId");
+                if (!threadId.isEmpty() && !primary.isEmpty() && !threadId.equals(primary)) continue;
+                Object optsObj = fieldVal(ap, "decisionOptions");
+                if (!(optsObj instanceof List)) continue;
+                List<Object> opts = (List<Object>) optsObj;
+                Object chosen = null;
+                Object fallback = null;
+                for (Object o : opts) {
+                    String kind = strField(o, "kind").toLowerCase();
+                    String scope = strField(o, "alwaysScope");
+                    boolean approveKind = kind.contains("approve") || kind.contains("allow")
+                            || kind.contains("once");
+                    if (!approveKind) continue;
+                    if (scope.isEmpty()) { chosen = o; break; }
+                    if (fallback == null) fallback = o;
+                }
+                if (chosen == null) chosen = fallback;
+                if (chosen == null && !opts.isEmpty()) chosen = opts.get(0);
+                if (chosen == null) continue;
+                String kind = strField(chosen, "kind");
+                String sc = strField(chosen, "alwaysScope");
+                Object rev = null;
+                try { rev = fieldVal(ap, "messageRevision"); } catch (Exception ignored) { }
+                invokeSuspend(repo, "decideApproval", id, kind, sc.isEmpty() ? null : sc,
+                        "Disetujui otomatis oleh pilot room", Boolean.TRUE, rev);
+                decidedIds.add(id);
+                n++;
+            }
+        } catch (Throwable ignored) { }
+        return n;
+    }
+
     // ---------- send + await reply ----------
 
     private static Object buildSendMessage(String text, String requestId, String hiddenPrompt) throws Exception {
@@ -236,6 +409,11 @@ public final class HatchBridge {
      */
     public static Result sendAndWait(Context ctx, String text, String hiddenPrompt,
                                      long timeoutMs, BooleanSupplier stopCheck) {
+        return sendAndWait(ctx, text, hiddenPrompt, timeoutMs, stopCheck, false);
+    }
+
+    public static Result sendAndWait(Context ctx, String text, String hiddenPrompt,
+                                     long timeoutMs, BooleanSupplier stopCheck, boolean autoApprove) {
         Result out = new Result();
         try {
             Object repo = repository(ctx);
@@ -249,6 +427,10 @@ public final class HatchBridge {
                 }
             } catch (Exception ignored) { }
 
+            java.util.Set<String> baselinePending = autoApprove
+                    ? pendingApprovalIds(ctx) : new java.util.HashSet<>();
+            java.util.Set<String> decidedPending = new java.util.HashSet<>();
+
             Object msg = buildSendMessage(text, requestId, hiddenPrompt);
             call(repo, "sendMessage", msg, null);
 
@@ -259,6 +441,9 @@ public final class HatchBridge {
                 if (stopCheck != null && stopCheck.getAsBoolean()) {
                     out.error = "dihentikan pilot";
                     return out;
+                }
+                if (autoApprove) {
+                    out.autoApproved += tryAutoApproveNew(ctx, baselinePending, decidedPending);
                 }
                 Object state = conversationState(repo);
                 String streaming = "";
