@@ -1,0 +1,276 @@
+package com.facebook.aura.mod;
+
+import android.content.Context;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+
+/**
+ * In-process bridge to Muse's own Hatch stack (reflection only, no compile-time
+ * dependency on aura classes):
+ *   AuraUserSessionStore.INSTANCE.getCurrentUserSession()
+ *   -> HatchPrimaryConversationRepository.Companion.getInstance(ctx, userSession).repository
+ *   -> HatchConversationRepository.sendMessage(HatchSendMessage, null)
+ *   -> poll conversationState for the AGENT reply.
+ * All class/field/method names verified by jadx decompilation of the original APK.
+ */
+public final class HatchBridge {
+
+    public static final class Result {
+        public String reply = null;
+        public String error = null;
+    }
+
+    private static Object cachedUserSession;
+    private static Object cachedRepo;
+
+    private HatchBridge() { }
+
+    // ---------- reflection helpers ----------
+
+    private static Method findMethod(Class<?> cls, String name, Object... args) {
+        Method fallback = null;
+        for (Method m : cls.getMethods()) {
+            if (!m.getName().equals(name)) continue;
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length != args.length) continue;
+            boolean ok = true;
+            boolean exact = true;
+            for (int i = 0; i < pts.length; i++) {
+                Object a = args[i];
+                if (a == null) {
+                    if (pts[i].isPrimitive()) { ok = false; break; }
+                    exact = false;
+                    continue;
+                }
+                Class<?> at = a.getClass();
+                if (!wrap(pts[i]).isAssignableFrom(at)) { ok = false; break; }
+                if (wrap(pts[i]) != at) exact = false;
+            }
+            if (!ok) continue;
+            if (exact) return m;
+            if (fallback == null) fallback = m;
+        }
+        return fallback;
+    }
+
+    private static Class<?> wrap(Class<?> c) {
+        if (!c.isPrimitive()) return c;
+        if (c == boolean.class) return Boolean.class;
+        if (c == int.class) return Integer.class;
+        if (c == long.class) return Long.class;
+        if (c == double.class) return Double.class;
+        if (c == float.class) return Float.class;
+        if (c == short.class) return Short.class;
+        if (c == byte.class) return Byte.class;
+        if (c == char.class) return Character.class;
+        return c;
+    }
+
+    private static Object call(Object target, String name, Object... args) throws Exception {
+        Method m = findMethod(target.getClass(), name, args);
+        if (m == null) throw new NoSuchMethodException(name + " on " + target.getClass().getName());
+        return m.invoke(target, args);
+    }
+
+    private static Object fieldVal(Object target, String name) throws Exception {
+        Field f = target.getClass().getField(name);
+        return f.get(target);
+    }
+
+    private static String enumName(Object v) {
+        if (v == null) return "";
+        try {
+            Method m = findMethod(v.getClass(), "name");
+            if (m != null) return String.valueOf(m.invoke(v));
+        } catch (Exception ignored) { }
+        return String.valueOf(v);
+    }
+
+    private static String causeMsg(Throwable e) {
+        Throwable c = e;
+        while (c.getCause() != null && c.getCause() != c) c = c.getCause();
+        return c.getClass().getSimpleName() + ": " + String.valueOf(c.getMessage());
+    }
+
+    // ---------- repository access ----------
+
+    public static synchronized Object repository(Context ctx) throws Exception {
+        Class<?> storeCls = Class.forName("com.facebook.aura.auth.store.AuraUserSessionStore");
+        Object store = storeCls.getField("INSTANCE").get(null);
+        Object userSession = call(store, "getCurrentUserSession");
+        if (userSession == null) {
+            throw new IllegalStateException("Belum ada sesi user — login dulu di Muse clone ini");
+        }
+        if (userSession == cachedUserSession && cachedRepo != null) return cachedRepo;
+
+        Class<?> repoCls = Class.forName("com.facebook.aura.conversation.repo.HatchPrimaryConversationRepository");
+        Object companion = repoCls.getField("Companion").get(null);
+        Object holder = call(companion, "getInstance", ctx.getApplicationContext(), userSession);
+        Object repo = call(holder, "getRepository");
+        if (repo == null) throw new IllegalStateException("Hatch repository null");
+        cachedUserSession = userSession;
+        cachedRepo = repo;
+        return repo;
+    }
+
+    private static Object conversationState(Object repo) throws Exception {
+        Object flow = fieldVal(repo, "conversationState");
+        return call(flow, "getValue");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> stateMessages(Object state) throws Exception {
+        Object v = fieldVal(state, "messages");
+        if (v instanceof List) return (List<Object>) v;
+        return new ArrayList<>();
+    }
+
+    private static long seqOf(Object msg) {
+        try {
+            Object s = fieldVal(msg, "seq");
+            return s instanceof Number ? ((Number) s).longValue() : -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private static String roleOf(Object msg) {
+        try {
+            return enumName(fieldVal(msg, "role"));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String strField(Object msg, String name) {
+        try {
+            Object v = fieldVal(msg, name);
+            return v == null ? "" : String.valueOf(v);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean boolField(Object msg, String name) {
+        try {
+            Object v = fieldVal(msg, name);
+            return v instanceof Boolean && (Boolean) v;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- send + await reply ----------
+
+    private static Object buildSendMessage(String text, String requestId, String hiddenPrompt) throws Exception {
+        Class<?> cls = Class.forName("com.facebook.aura.model.HatchSendMessage");
+        Class<?> pdi = Class.forName("com.facebook.aura.model.PendingDiscussionItem");
+        Class<?> ra = Class.forName("com.facebook.aura.model.ReplyAttribution");
+        Class<?> origin = Class.forName("com.facebook.aura.model.HatchMessageOrigin");
+        Constructor<?> ctor = cls.getConstructor(
+                String.class, String.class, pdi, List.class, List.class, ra,
+                Map.class, Map.class, String.class, boolean.class, String.class,
+                Map.class, origin);
+        return ctor.newInstance(
+                text, requestId, null, new ArrayList<>(), new ArrayList<>(), null,
+                null, null, hiddenPrompt, false, null, new HashMap<>(), null);
+    }
+
+    /**
+     * Sends one turn through the app's own Hatch repository and waits for the
+     * AGENT reply. Returns Result with either reply or error set.
+     */
+    public static Result sendAndWait(Context ctx, String text, String hiddenPrompt,
+                                     long timeoutMs, BooleanSupplier stopCheck) {
+        Result out = new Result();
+        try {
+            Object repo = repository(ctx);
+            String requestId = UUID.randomUUID().toString();
+
+            long baselineSeq = -1;
+            try {
+                for (Object m : stateMessages(conversationState(repo))) {
+                    baselineSeq = Math.max(baselineSeq, seqOf(m));
+                }
+            } catch (Exception ignored) { }
+
+            Object msg = buildSendMessage(text, requestId, hiddenPrompt);
+            call(repo, "sendMessage", msg, null);
+
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            String lastText = null;
+            int stable = 0;
+            while (System.currentTimeMillis() < deadline) {
+                if (stopCheck != null && stopCheck.getAsBoolean()) {
+                    out.error = "dihentikan pilot";
+                    return out;
+                }
+                Object state = conversationState(repo);
+                String streaming = "";
+                try {
+                    streaming = enumName(fieldVal(state, "streamingState"));
+                } catch (Exception ignored) { }
+
+                String candidate = null;
+                boolean candidateIsOurs = false;
+                String sendError = "";
+                for (Object m : stateMessages(state)) {
+                    String role = roleOf(m);
+                    String req = strField(m, "requestId");
+                    if ("USER".equals(role)) {
+                        if (requestId.equals(req)) {
+                            String err = strField(m, "sendErrorMessage");
+                            if (!err.trim().isEmpty()) sendError = err.trim();
+                        }
+                        continue;
+                    }
+                    if (!"AGENT".equals(role)) continue;
+                    String content = strField(m, "content").trim();
+                    if (content.isEmpty() || boolField(m, "isPending")) continue;
+                    boolean ours = requestId.equals(req);
+                    long s = seqOf(m);
+                    if (!ours && s >= 0 && baselineSeq >= 0 && s <= baselineSeq) continue;
+                    if (candidate == null || ours) {
+                        candidate = content;
+                        candidateIsOurs = ours;
+                    }
+                }
+                if (!sendError.isEmpty()) {
+                    out.error = "Muse gagal mengirim: " + sendError;
+                    return out;
+                }
+                if (candidate != null) {
+                    if (candidate.equals(lastText)) stable++;
+                    else { lastText = candidate; stable = 0; }
+                    if (candidateIsOurs || "Done".equals(streaming)) {
+                        if (stable >= 1 || candidateIsOurs) {
+                            out.reply = candidate;
+                            return out;
+                        }
+                    }
+                }
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    out.error = "terinterupsi";
+                    return out;
+                }
+            }
+            out.error = "Balasan Muse tidak datang dalam " + (timeoutMs / 1000)
+                    + " detik (gateway/sesi?). Coba Lanjut untuk retry, atau pakai mode Relay.";
+            return out;
+        } catch (Throwable e) {
+            out.error = "Bridge Hatch gagal: " + causeMsg(e);
+            return out;
+        }
+    }
+}

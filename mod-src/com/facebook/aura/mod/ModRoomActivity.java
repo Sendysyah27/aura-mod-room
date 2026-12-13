@@ -5,9 +5,12 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.widget.Button;
 import android.widget.EditText;
@@ -54,10 +57,24 @@ public class ModRoomActivity extends Activity {
     private ModStore.Agent moderator;
     private String currentPrompt = "";
 
+    // Native Hatch engine state
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
+    private boolean engineNative = true;
+    private Button engineBtn;
+    private Button nativeStartBtn;
+    private Button nativePauseBtn;
+    private volatile boolean nativeRunning = false;
+    private volatile boolean nativePaused = false;
+    private volatile boolean nativeStopped = false;
+    private volatile boolean nativeSending = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new ModStore(this);
+        prefs = getSharedPreferences("aura_mod_prefs", MODE_PRIVATE);
+        engineNative = !"relay".equals(prefs.getString("engine", "native"));
         roomId = getIntent().getLongExtra(EXTRA_ROOM_ID, 0);
         reload();
         if (room == null) { finish(); return; }
@@ -90,6 +107,17 @@ public class ModRoomActivity extends Activity {
             toast("Mode: " + room.mode);
         });
         pilot.addView(modeBtn);
+        engineBtn = Ui.ghost(this, "Mesin: Native Hatch");
+        engineBtn.setOnClickListener(v -> {
+            engineNative = !engineNative;
+            prefs.edit().putString("engine", engineNative ? "native" : "relay").apply();
+            if (!engineNative) nativeStopped = true;
+            refresh();
+            toast(engineNative
+                    ? "Mesin Native Hatch: giliran dikirim langsung dari dalam app"
+                    : "Mesin Relay: prompt disalin pilot ke Muse seperti sebelumnya");
+        });
+        pilot.addView(engineBtn);
         root.addView(pilot);
 
         // Current turn / relay card
@@ -118,6 +146,31 @@ public class ModRoomActivity extends Activity {
         skipBtn.setOnClickListener(v -> skipTurn());
         turn.addView(skipBtn);
         root.addView(turn);
+
+        // Native Hatch loop controls
+        LinearLayout nativeCard = Ui.card(this);
+        nativeCard.addView(Ui.body(this, "NATIVE HATCH (in-process)"));
+        nativeStartBtn = Ui.primary(this, "Mulai Otomatis (Native)");
+        nativeStartBtn.setOnClickListener(v -> startNativeLoop());
+        nativeCard.addView(nativeStartBtn);
+        nativePauseBtn = Ui.ghost(this, "Jeda / Lanjut");
+        nativePauseBtn.setOnClickListener(v -> {
+            nativePaused = !nativePaused;
+            if (!nativePaused) { /* resume waits below */ }
+            postStatus(nativePaused ? "Loop native dijeda pilot." : "Loop native lanjut.");
+            refresh();
+        });
+        nativeCard.addView(nativePauseBtn);
+        Button nativeStopBtn = Ui.danger(this, "Stop Loop Native");
+        nativeStopBtn.setOnClickListener(v -> {
+            nativeStopped = true;
+            postStatus("Stop loop native diminta pilot...");
+        });
+        nativeCard.addView(nativeStopBtn);
+        nativeCard.addView(Ui.dim(this, "Mode Pilot: loop berhenti di tiap giliran menunggu SETUJUI / SKIP / paksa agent. "
+                + "Mode Auto: loop jalan sendiri sampai ronde habis / moderator menyimpulkan. "
+                + "Balasan asli akan terlihat juga di chat Muse sesi ini."));
+        root.addView(nativeCard);
 
         // Force speaker
         forceBox = Ui.card(this);
@@ -250,6 +303,7 @@ public class ModRoomActivity extends Activity {
         if (t.isEmpty()) { toast("Perintah utama kosong"); return; }
         room.mainTask = t;
         room.awaitingPilot = 0;
+        nativePaused = false;
         store.saveRoom(room);
         store.addMessage(roomId, "PILOT", "pilot", "PERINTAH UTAMA BARU: " + t);
         refresh();
@@ -261,6 +315,7 @@ public class ModRoomActivity extends Activity {
         if (t.isEmpty()) return;
         pilotField.setText("");
         room.awaitingPilot = 0;
+        nativePaused = false;
         if (!"done".equals(room.status) && !"draft".equals(room.status)) room.status = "live";
         store.saveRoom(room);
         store.addMessage(roomId, "PILOT", "pilot", t);
@@ -312,6 +367,117 @@ public class ModRoomActivity extends Activity {
         }
         store.saveRoom(room);
         refresh();
+    }
+
+    // ---------- native Hatch loop (in-process, no clipboard) ----------
+
+    private void startNativeLoop() {
+        if (!engineNative) { toast("Aktifkan Mesin Native Hatch dulu"); return; }
+        reload();
+        if (room == null || "done".equals(room.status)) { toast("Room sudah selesai"); return; }
+        nativeStopped = false;
+        if (nativeRunning) {
+            nativePaused = false;
+            postStatus("Loop native lanjut.");
+            return;
+        }
+        nativePaused = false;
+        Thread t = new Thread(this::nativeLoop, "native-room-loop");
+        t.start();
+        postStatus("Loop native dimulai (mode " + room.mode + ")...");
+    }
+
+    private void nativeLoop() {
+        nativeRunning = true;
+        nativeSending = false;
+        try {
+            while (!nativeStopped) {
+                reload();
+                if (room == null || "done".equals(room.status)) break;
+                ModStore.Agent speaker = currentSpeaker();
+                if (speaker == null) break;
+                boolean concluding = "mod".equals(room.status);
+
+                if ("pilot".equals(room.mode) && room.turnApproved == 0) {
+                    postStatus("Mode Pilot: menunggu aba-aba untuk " + speaker.name + " (Setujui / Skip / paksa agent).");
+                    while (!nativeStopped) {
+                        reload();
+                        if (room == null || "done".equals(room.status) || room.turnApproved == 1) break;
+                        sleepPoll();
+                    }
+                    if (nativeStopped) break;
+                    reload();
+                    if (room == null || "done".equals(room.status)) break;
+                    speaker = currentSpeaker();
+                    if (speaker == null) break;
+                    concluding = "mod".equals(room.status);
+                }
+
+                while (nativePaused && !nativeStopped) sleepPoll();
+                if (nativeStopped) break;
+
+                String hidden;
+                String text;
+                if (concluding) {
+                    hidden = "Anda " + speaker.name + ", moderator room diskusi. Tugas tetapmu: " + speaker.task
+                            + ". Tugas utama room: " + room.mainTask;
+                    text = "Transkrip penuh room:\n" + transcriptTail(12000)
+                            + "\n\nTulis simpulan akhir diskusi: hasil utama, keputusan/kesepakatan, dan langkah berikutnya. Ringkas dan jelas (maks ~4 paragraf).";
+                } else {
+                    hidden = "Anda adalah " + speaker.name + ", anggota room diskusi multi-agent. Tugas tetapmu: " + speaker.task
+                            + ". Tugas utama room (perintah pilot): " + room.mainTask
+                            + ". Balasanmu akan diteruskan ke agent berikutnya. Boleh @mention nama agent lain untuk menyerahkan giliran, atau @pilot bila butuh keputusan pilot.";
+                    text = "Transkrip room sejauh ini:\n" + transcriptTail(6000)
+                            + "\n\nBerikan kontribusi berikutnya sebagai " + speaker.name + " sesuai tugasmu (maks ~3 paragraf, jangan ulangi pesan orang lain).";
+                }
+
+                postStatus((concluding ? "Moderator " : "Agent ") + speaker.name + " sedang bicara lewat Hatch asli...");
+                nativeSending = true;
+                mainHandler.post(this::refresh);
+                HatchBridge.Result res = HatchBridge.sendAndWait(
+                        getApplicationContext(), text, hidden, 180_000L, () -> nativeStopped);
+                nativeSending = false;
+                if (nativeStopped) break;
+
+                if (res.error != null) {
+                    reload();
+                    store.addMessage(roomId, "SISTEM", "system",
+                            "Native gagal untuk " + speaker.name + ": " + res.error);
+                    nativePaused = true;
+                    postStatus("Error native pada " + speaker.name
+                            + ". Perbaiki (login/sesi), lalu tekan Mulai Otomatis untuk retry giliran yang sama.");
+                    mainHandler.post(this::refresh);
+                    while (nativePaused && !nativeStopped) sleepPoll();
+                    continue;
+                }
+
+                String reply = res.reply == null ? "" : res.reply.trim();
+                reload();
+                ModStore.Agent spk = speaker;
+                store.addMessage(roomId, spk.name, concluding ? "moderator" : "agent", reply);
+                advance(spk, reply);
+                store.saveRoom(room);
+                if (room.awaitingPilot == 1) {
+                    nativePaused = true;
+                    postStatus(spk.name + " memanggil @pilot. Loop menunggu arahanmu (Kirim Pesan Pilot / Lanjut).");
+                } else {
+                    postStatus("Giliran " + spk.name + " selesai. Lanjut...");
+                }
+                mainHandler.post(this::refresh);
+            }
+        } finally {
+            nativeRunning = false;
+            nativeSending = false;
+            mainHandler.post(this::refresh);
+        }
+    }
+
+    private void sleepPoll() {
+        try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    private void postStatus(String s) {
+        mainHandler.post(() -> { if (statusView != null) statusView.setText(s); });
     }
 
     // ---------- prompt ----------
@@ -387,10 +553,19 @@ public class ModRoomActivity extends Activity {
             }
         }
         boolean canRelay = !done && speaker != null && !gated();
-        copyOpenBtn.setEnabled(canRelay);
-        saveReplyBtn.setEnabled(!done && speaker != null);
-        skipBtn.setEnabled(!done && speaker != null);
-        replyField.setEnabled(!done);
+        copyOpenBtn.setEnabled(!engineNative && canRelay);
+        saveReplyBtn.setEnabled(!engineNative && !done && speaker != null);
+        skipBtn.setEnabled(!done && speaker != null && !nativeSending);
+        replyField.setEnabled(!engineNative && !done);
+        if (engineBtn != null) {
+            engineBtn.setText(engineNative ? "Mesin: Native Hatch" : "Mesin: Relay Clipboard");
+        }
+        if (nativeStartBtn != null) nativeStartBtn.setEnabled(engineNative && !done);
+        if (nativePauseBtn != null) nativePauseBtn.setEnabled(engineNative && nativeRunning);
+        if (engineNative && speaker != null && !done && !gated()) {
+            promptView.setText("MODE NATIVE HATCH — giliran " + speaker.name
+                    + " dikirim langsung ke sesi Muse ini.\n\n" + currentPrompt);
+        }
 
         // Force-speaker buttons (rebuilt each refresh; small lists).
         int childCount = forceBox.getChildCount();
@@ -468,6 +643,7 @@ public class ModRoomActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        nativeStopped = true;
         if (store != null) store.closeQuietly();
         super.onDestroy();
     }
