@@ -1,6 +1,7 @@
 package com.facebook.aura.mod;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
@@ -137,6 +138,55 @@ final class Ui {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, dp(a, 6), 0, dp(a, 6));
         b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** Purple-to-teal diagonal gradient like the reference app. */
+    static GradientDrawable gradientBg() {
+        GradientDrawable g = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.parseColor("#3B1178"), Color.parseColor("#17102E"), Color.parseColor("#063A3A")});
+        return g;
+    }
+
+    static GradientDrawable pillBg(int fill, Activity a) {
+        return rounded(fill, 28, a);
+    }
+
+    /** Bottom pill navigation: Accounts / Rooms / Broadcast / Targets. */
+    static LinearLayout bottomNav(Activity a, String current) {
+        LinearLayout nav = new LinearLayout(a);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackground(rounded(Color.parseColor("#14101F"), 28, a));
+        int p = dp(a, 6);
+        nav.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        navLp.setMargins(dp(a, 10), dp(a, 6), dp(a, 10), dp(a, 10));
+        nav.setLayoutParams(navLp);
+        nav.addView(navBtn(a, "Accounts", "accounts".equals(current), ModMainActivity.class));
+        nav.addView(navBtn(a, "Rooms", "rooms".equals(current), ModRoomListActivity.class));
+        nav.addView(navBtn(a, "Broadcast", "broadcast".equals(current), BroadcastActivity.class));
+        nav.addView(navBtn(a, "Targets", "targets".equals(current), TargetActivity.class));
+        return nav;
+    }
+
+    private static Button navBtn(Activity a, String label, boolean active, Class<?> target) {
+        Button b = new Button(a);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTextColor(active ? Color.WHITE : DIM);
+        b.setBackground(rounded(active ? ACCENT : Color.TRANSPARENT, 20, a));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(a, 2), 0, dp(a, 2), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> {
+            if (active) return;
+            Intent i = new Intent(a, target);
+            i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            a.startActivity(i);
+        });
         return b;
     }
 

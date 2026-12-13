@@ -21,7 +21,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -38,9 +37,10 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Group-chat room UI over the pilot-relay / native-Hatch engines.
- * Agent messages = left bubbles with avatar+name, pilot = right bubbles,
- * main order pinned on top, composer at the bottom. Engine loop unchanged.
+ * Group-chat room (Muse Talk style) inside native Muse:
+ * floating pill header with stacked agent avatars, pinned pilot order,
+ * bubbles with division badges, composer pill at the bottom.
+ * Engines: native Hatch in-process (default) or clipboard relay.
  */
 public class ModRoomActivity extends Activity {
 
@@ -52,7 +52,6 @@ public class ModRoomActivity extends Activity {
             Color.parseColor("#FBBF24"), Color.parseColor("#F87171"),
             Color.parseColor("#22D3EE"), Color.parseColor("#FB923C"),
     };
-    private static final int PILOT_COLOR = Color.parseColor("#C4B5FD");
 
     private ModStore store;
     private long roomId;
@@ -60,15 +59,16 @@ public class ModRoomActivity extends Activity {
     private boolean engineNative = true;
 
     private TextView titleView;
-    private TextView subtitleView;
     private TextView statusView;
     private TextView pinnedView;
-    private LinearLayout chipsBox;
+    private TextView memberCountView;
+    private LinearLayout stackBox;
     private LinearLayout messagesBox;
     private ScrollView messagesScroll;
     private LinearLayout actionBar;
     private LinearLayout controlsBar;
     private EditText composerField;
+    private EditText relayReplyField;
 
     private ModStore.Room room;
     private List<ModStore.Agent> members = new ArrayList<>();
@@ -81,9 +81,6 @@ public class ModRoomActivity extends Activity {
     private volatile boolean nativePaused = false;
     private volatile boolean nativeStopped = false;
     private volatile boolean nativeSending = false;
-    private EditText relayReplyField;
-    private Button engineQuickBtn;
-    private Button modeQuickBtn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,250 +94,273 @@ public class ModRoomActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.BG);
+        root.setBackground(Ui.gradientBg());
 
-        // ---- header (group title + members + status) ----
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setBackgroundColor(Ui.CARD);
-        int hp = Ui.dp(this, 10);
-        header.setPadding(hp, hp, hp, hp);
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(buildPillHeader());
+        root.addView(buildPinnedBar());
 
-        TextView groupAvatar = avatarView(initials(room.title), Color.parseColor("#6D28D9"), 44);
-        header.addView(groupAvatar);
-
-        LinearLayout headText = new LinearLayout(this);
-        headText.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams htLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        htLp.setMargins(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
-        headText.setLayoutParams(htLp);
-        titleView = new TextView(this);
-        titleView.setTextColor(Ui.TEXT);
-        titleView.setTextSize(17);
-        titleView.setTypeface(titleView.getTypeface(), Typeface.BOLD);
-        titleView.setMaxLines(1);
-        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headText.addView(titleView);
-        subtitleView = Ui.dim(this, "");
-        subtitleView.setMaxLines(1);
-        subtitleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headText.addView(subtitleView);
-        statusView = Ui.dim(this, "");
-        statusView.setTextSize(11);
-        headText.addView(statusView);
-        header.addView(headText);
-        root.addView(header);
-
-        // ---- quick action chips (engine/mode/export/...) ----
-        HorizontalScrollView chipsScroll = new HorizontalScrollView(this);
-        chipsScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout quickRow = new LinearLayout(this);
-        quickRow.setOrientation(LinearLayout.HORIZONTAL);
-        quickRow.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4));
-        quickRow.setBackgroundColor(Ui.CARD);
-        Button engineBtn = smallGhost("Mesin: Native");
-        engineQuickBtn = engineBtn;
-        engineBtn.setOnClickListener(v -> {
-            engineNative = !engineNative;
-            prefs.edit().putString("engine", engineNative ? "native" : "relay").apply();
-            if (!engineNative) nativeStopped = true;
-            refresh();
-            toast(engineNative ? "Mesin Native Hatch aktif" : "Mesin Relay aktif");
-        });
-        quickRow.addView(engineBtn);
-        Button modeBtn = smallGhost("Mode: Pilot");
-        modeQuickBtn = modeBtn;
-        modeBtn.setOnClickListener(v -> {
-            room.mode = "pilot".equals(room.mode) ? "auto" : "pilot";
-            store.saveRoom(room);
-            refresh();
-            toast("Mode: " + room.mode);
-        });
-        quickRow.addView(modeBtn);
-        Button conclBtn = smallGhost("Simpulkan");
-        conclBtn.setOnClickListener(v -> {
-            if (moderator == null) { toast("Room ini tidak punya moderator"); return; }
-            room.status = "mod";
-            room.turnApproved = 0;
-            store.saveRoom(room);
-            refresh();
-        });
-        quickRow.addView(conclBtn);
-        Button exportBtn = smallGhost("Export");
-        exportBtn.setOnClickListener(v -> exportTranscript());
-        quickRow.addView(exportBtn);
-        Button stopBtn = smallGhost("Selesai");
-        stopBtn.setOnClickListener(v -> {
-            room.status = "done";
-            store.saveRoom(room);
-            store.addMessage(roomId, "PILOT", "system", "Pilot menutup room.");
-            refresh();
-        });
-        quickRow.addView(stopBtn);
-        chipsScroll.addView(quickRow);
-        root.addView(chipsScroll);
-
-        // ---- pinned main order ----
-        LinearLayout pinned = new LinearLayout(this);
-        pinned.setOrientation(LinearLayout.HORIZONTAL);
-        pinned.setBackgroundColor(Ui.CARD2);
-        pinned.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-        pinned.setGravity(Gravity.CENTER_VERTICAL);
-        TextView pinIcon = Ui.body(this, "📌");
-        pinned.addView(pinIcon);
-        pinnedView = Ui.dim(this, "");
-        LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pinLp.setMargins(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
-        pinnedView.setLayoutParams(pinLp);
-        pinnedView.setMaxLines(2);
-        pinnedView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        pinned.addView(pinnedView);
-        TextView pinEdit = Ui.body(this, "Ubah");
-        pinEdit.setTextColor(Ui.ACCENT);
-        pinned.addView(pinEdit);
-        pinned.setOnClickListener(v -> editMainTaskDialog());
-        root.addView(pinned);
-
-        // ---- member chips (tap = suruh bicara) ----
-        HorizontalScrollView memberScroll = new HorizontalScrollView(this);
-        memberScroll.setHorizontalScrollBarEnabled(false);
-        chipsBox = new LinearLayout(this);
-        chipsBox.setOrientation(LinearLayout.HORIZONTAL);
-        chipsBox.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
-        memberScroll.addView(chipsBox);
-        root.addView(memberScroll);
-
-        // ---- messages ----
         messagesBox = new LinearLayout(this);
         messagesBox.setOrientation(LinearLayout.VERTICAL);
-        int mp = Ui.dp(this, 10);
+        int mp = Ui.dp(this, 12);
         messagesBox.setPadding(mp, mp, mp, mp);
         messagesScroll = new ScrollView(this);
         messagesScroll.setFillViewport(true);
         messagesScroll.addView(messagesBox);
-        LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        messagesScroll.setLayoutParams(msLp);
+        messagesScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(messagesScroll);
 
-        // ---- contextual action bar (approve / relay reply / done) ----
         actionBar = new LinearLayout(this);
         actionBar.setOrientation(LinearLayout.VERTICAL);
-        actionBar.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
-        actionBar.setBackgroundColor(Ui.CARD);
+        actionBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         root.addView(actionBar);
 
-        // ---- transport controls (native) ----
         controlsBar = new LinearLayout(this);
         controlsBar.setOrientation(LinearLayout.HORIZONTAL);
-        controlsBar.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        controlsBar.setBackgroundColor(Ui.CARD);
+        controlsBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
         Button startBtn = Ui.primary(this, "▶ Mulai");
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bLp.setMargins(0, 0, Ui.dp(this, 6), 0);
-        startBtn.setLayoutParams(bLp);
-        startBtn.setTag("nativeStart");
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b1.setMargins(0, 0, Ui.dp(this, 6), 0);
+        startBtn.setLayoutParams(b1);
         startBtn.setOnClickListener(v -> startNativeLoop());
         controlsBar.addView(startBtn);
         Button pauseBtn = Ui.ghost(this, "Jeda/Lanjut");
-        LinearLayout.LayoutParams bLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bLp2.setMargins(0, 0, Ui.dp(this, 6), 0);
-        pauseBtn.setLayoutParams(bLp2);
-        pauseBtn.setTag("nativePause");
+        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b2.setMargins(0, 0, Ui.dp(this, 6), 0);
+        pauseBtn.setLayoutParams(b2);
         pauseBtn.setOnClickListener(v -> {
             nativePaused = !nativePaused;
             postStatus(nativePaused ? "Loop dijeda pilot." : "Loop lanjut.");
         });
         controlsBar.addView(pauseBtn);
-        Button stopLoopBtn = Ui.ghost(this, "Stop");
-        LinearLayout.LayoutParams bLp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        stopLoopBtn.setLayoutParams(bLp3);
-        stopLoopBtn.setTag("nativeStop");
-        stopLoopBtn.setOnClickListener(v -> {
+        Button stopBtn = Ui.ghost(this, "Stop");
+        stopBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        stopBtn.setOnClickListener(v -> {
             nativeStopped = true;
             postStatus("Stop loop diminta pilot...");
         });
-        controlsBar.addView(stopLoopBtn);
+        controlsBar.addView(stopBtn);
         root.addView(controlsBar);
 
-        // ---- composer ----
-        LinearLayout composer = new LinearLayout(this);
-        composer.setOrientation(LinearLayout.HORIZONTAL);
-        composer.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 10));
-        composer.setGravity(Gravity.CENTER_VERTICAL);
-        composerField = new EditText(this);
-        composerField.setHint("Kirim pesan pilot...");
-        composerField.setHintTextColor(Ui.DIM);
-        composerField.setTextColor(Ui.TEXT);
-        composerField.setBackground(Ui.rounded(Ui.CARD2, 24, this));
-        int cp = Ui.dp(this, 12);
-        composerField.setPadding(cp, cp, cp, cp);
-        composerField.setTextSize(15);
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        composerField.setLayoutParams(cLp);
-        composer.addView(composerField);
-        Button sendBtn = new Button(this);
-        sendBtn.setText("➤");
-        sendBtn.setTextColor(Color.WHITE);
-        sendBtn.setBackground(Ui.rounded(Ui.ACCENT, 24, this));
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48));
-        sLp.setMargins(Ui.dp(this, 8), 0, 0, 0);
-        sendBtn.setLayoutParams(sLp);
-        sendBtn.setOnClickListener(v -> injectPilot());
-        composer.addView(sendBtn);
-        root.addView(composer);
-
+        root.addView(buildComposer());
         setContentView(root);
         refresh();
     }
 
-    private Button smallGhost(String text) {
-        Button b = Ui.ghost(this, text);
-        b.setTextSize(12);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, Ui.dp(this, 6), 0);
-        b.setLayoutParams(lp);
-        return b;
+    private View buildPillHeader() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 4));
+
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setBackground(Ui.pillBg(Color.parseColor("#2E2450"), this));
+        int pp = Ui.dp(this, 10);
+        pill.setPadding(pp, Ui.dp(this, 8), pp, Ui.dp(this, 8));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pill.setLayoutParams(pillLp);
+
+        TextView back = new TextView(this);
+        back.setText("‹");
+        back.setTextColor(Ui.TEXT);
+        back.setTextSize(24);
+        back.setGravity(Gravity.CENTER);
+        int bd = Ui.dp(this, 36);
+        back.setLayoutParams(new LinearLayout.LayoutParams(bd, bd));
+        back.setOnClickListener(v -> finish());
+        pill.addView(back);
+
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        center.setLayoutParams(cLp);
+
+        stackBox = new LinearLayout(this);
+        stackBox.setGravity(Gravity.CENTER);
+        stackBox.setOnClickListener(v -> showMembersDialog());
+        center.addView(stackBox);
+
+        memberCountView = new TextView(this);
+        memberCountView.setTextColor(Ui.TEXT);
+        memberCountView.setTextSize(13);
+        center.addView(memberCountView);
+
+        titleView = new TextView(this);
+        titleView.setTextColor(Ui.DIM);
+        titleView.setTextSize(11);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        center.addView(titleView);
+
+        statusView = new TextView(this);
+        statusView.setTextColor(Ui.DIM);
+        statusView.setTextSize(11);
+        statusView.setMaxLines(1);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        center.addView(statusView);
+        pill.addView(center);
+
+        TextView menu = new TextView(this);
+        menu.setText("⋮");
+        menu.setTextColor(Ui.TEXT);
+        menu.setTextSize(22);
+        menu.setGravity(Gravity.CENTER);
+        menu.setLayoutParams(new LinearLayout.LayoutParams(bd, bd));
+        menu.setOnClickListener(v -> showMenuDialog());
+        pill.addView(menu);
+
+        wrap.addView(pill);
+        return wrap;
     }
 
-    private TextView avatarView(String initials, int color, int sizeDp) {
-        TextView v = new TextView(this);
-        v.setText(initials);
-        v.setTextColor(Color.WHITE);
-        v.setTextSize(sizeDp >= 44 ? 16 : 13);
-        v.setTypeface(v.getTypeface(), Typeface.BOLD);
-        v.setGravity(Gravity.CENTER);
+    private View buildPinnedBar() {
+        LinearLayout pinned = new LinearLayout(this);
+        pinned.setOrientation(LinearLayout.HORIZONTAL);
+        pinned.setGravity(Gravity.CENTER_VERTICAL);
+        pinned.setBackground(Ui.rounded(Color.parseColor("#241D33"), 16, this));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
+        pinned.setLayoutParams(lp);
+        int pp = Ui.dp(this, 10);
+        pinned.setPadding(pp, Ui.dp(this, 7), pp, Ui.dp(this, 7));
+
+        TextView icon = Ui.body(this, "📌");
+        pinned.addView(icon);
+        pinnedView = Ui.body(this, "");
+        pinnedView.setTextSize(13);
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pvLp.setMargins(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        pinnedView.setLayoutParams(pvLp);
+        pinnedView.setMaxLines(2);
+        pinnedView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pinned.addView(pinnedView);
+        TextView edit = Ui.body(this, "Ubah");
+        edit.setTextColor(Ui.ACCENT);
+        edit.setTextSize(13);
+        pinned.addView(edit);
+        pinned.setOnClickListener(v -> editMainTaskDialog());
+        return pinned;
+    }
+
+    private View buildComposer() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(Ui.pillBg(Color.parseColor("#241D33"), this));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.setMargins(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 12));
+        bar.setLayoutParams(barLp);
+        int pp = Ui.dp(this, 8);
+        bar.setPadding(pp, pp, pp, pp);
+
+        TextView attach = new TextView(this);
+        attach.setText("📎");
+        attach.setTextSize(18);
+        attach.setGravity(Gravity.CENTER);
+        int ad = Ui.dp(this, 40);
+        attach.setLayoutParams(new LinearLayout.LayoutParams(ad, ad));
+        attach.setOnClickListener(v -> toast("Lampiran belum didukung di room native — pilot kirim teks dulu."));
+        bar.addView(attach);
+
+        composerField = new EditText(this);
+        composerField.setHint("Tulis sebagai Pilot");
+        composerField.setHintTextColor(Ui.DIM);
+        composerField.setTextColor(Ui.TEXT);
+        composerField.setBackground(null);
+        composerField.setTextSize(15);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        composerField.setLayoutParams(fLp);
+        bar.addView(composerField);
+
+        Button send = new Button(this);
+        send.setText("➤");
+        send.setTextColor(Color.WHITE);
+        send.setTextSize(16);
         GradientDrawable g = new GradientDrawable();
         g.setShape(GradientDrawable.OVAL);
-        g.setColor(color);
-        v.setBackground(g);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(this, sizeDp), Ui.dp(this, sizeDp));
-        v.setLayoutParams(lp);
-        return v;
+        g.setColor(Ui.ACCENT);
+        send.setBackground(g);
+        int sd = Ui.dp(this, 44);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(sd, sd);
+        sLp.setMargins(Ui.dp(this, 6), 0, 0, 0);
+        send.setLayoutParams(sLp);
+        send.setOnClickListener(v -> injectPilot());
+        bar.addView(send);
+        return bar;
     }
 
-    private static String initials(String s) {
-        if (s == null || s.trim().isEmpty()) return "?";
-        StringBuilder sb = new StringBuilder();
-        for (String w : s.trim().split("\\s+")) {
-            if (sb.length() >= 2) break;
-            sb.append(Character.toUpperCase(w.charAt(0)));
-        }
-        return sb.toString();
+    private void showMenuDialog() {
+        String[] items = {
+                "Mesin: " + (engineNative ? "Native Hatch" : "Relay") + " (ketuk ganti)",
+                "Mode: " + room.mode + " (ketuk ganti)",
+                "Simpulkan dengan moderator",
+                "Export transkrip .txt",
+                "Selesai tanpa simpulan",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(room.title)
+                .setItems(items, (d, w) -> {
+                    switch (w) {
+                        case 0:
+                            engineNative = !engineNative;
+                            prefs.edit().putString("engine", engineNative ? "native" : "relay").apply();
+                            if (!engineNative) nativeStopped = true;
+                            refresh();
+                            break;
+                        case 1:
+                            room.mode = "pilot".equals(room.mode) ? "auto" : "pilot";
+                            store.saveRoom(room);
+                            refresh();
+                            break;
+                        case 2:
+                            if (moderator == null) { toast("Room ini tidak punya moderator"); return; }
+                            room.status = "mod";
+                            room.turnApproved = 0;
+                            store.saveRoom(room);
+                            refresh();
+                            break;
+                        case 3:
+                            exportTranscript();
+                            break;
+                        case 4:
+                            room.status = "done";
+                            store.saveRoom(room);
+                            store.addMessage(roomId, "PILOT", "system", "Pilot menutup room.");
+                            refresh();
+                            break;
+                        default:
+                            break;
+                    }
+                })
+                .show();
     }
 
-    private int colorFor(ModStore.Agent a) {
-        Integer c = colorByAgent.get(a.id);
-        if (c == null) {
-            int idx = members.indexOf(a);
-            if (idx < 0) idx = colorByAgent.size();
-            c = AGENT_COLORS[Math.abs(idx) % AGENT_COLORS.length];
-            if (moderator != null && a.id == moderator.id) c = Color.parseColor("#EAB308");
-            colorByAgent.put(a.id, c);
+    private void showMembersDialog() {
+        List<ModStore.Agent> all = new ArrayList<>(members);
+        if (moderator != null && !all.contains(moderator)) all.add(moderator);
+        if (all.isEmpty()) { toast("Belum ada agent anggota"); return; }
+        String[] names = new String[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            names[i] = all.get(i).name + "  •  Division " + all.get(i).targetIdx
+                    + "  —  " + all.get(i).task;
         }
-        return c;
+        new AlertDialog.Builder(this)
+                .setTitle("Anggota — tap = suruh bicara")
+                .setItems(names, (d, w) -> {
+                    ModStore.Agent a = all.get(w);
+                    room.forcedId = a.id;
+                    room.nextIdx = indexOf(a);
+                    room.turnApproved = 1;
+                    if ("mod".equals(room.status)) room.status = "live";
+                    store.saveRoom(room);
+                    refresh();
+                    toast(a.name + " bicara berikutnya");
+                })
+                .show();
     }
 
     // ---------- data / state ----------
@@ -380,11 +400,8 @@ public class ModRoomActivity extends Activity {
             room.awaitingPilot = 1;
         }
         ModStore.Agent mentioned = firstMentioned(replyBody, speaker);
-        if (mentioned != null) {
-            room.nextIdx = indexOf(mentioned);
-        } else {
-            room.nextIdx = indexOf(speaker) + 1;
-        }
+        if (mentioned != null) room.nextIdx = indexOf(mentioned);
+        else room.nextIdx = indexOf(speaker) + 1;
         if (!members.isEmpty() && room.nextIdx >= members.size()) {
             room.nextIdx = 0;
             room.curRound++;
@@ -419,6 +436,18 @@ public class ModRoomActivity extends Activity {
             if (p >= 0 && p < bestPos) { bestPos = p; best = a; }
         }
         return best;
+    }
+
+    private int colorFor(ModStore.Agent a) {
+        Integer c = colorByAgent.get(a.id);
+        if (c == null) {
+            int idx = members.indexOf(a);
+            if (idx < 0) idx = colorByAgent.size();
+            c = AGENT_COLORS[Math.abs(idx) % AGENT_COLORS.length];
+            if (moderator != null && a.id == moderator.id) c = Color.parseColor("#EAB308");
+            colorByAgent.put(a.id, c);
+        }
+        return c;
     }
 
     // ---------- pilot actions ----------
@@ -533,7 +562,7 @@ public class ModRoomActivity extends Activity {
     // ---------- native Hatch loop ----------
 
     private void startNativeLoop() {
-        if (!engineNative) { toast("Aktifkan Mesin Native Hatch dulu"); return; }
+        if (!engineNative) { toast("Aktifkan Mesin Native Hatch dulu (menu ⋮)"); return; }
         reload();
         if (room == null || "done".equals(room.status)) { toast("Room sudah selesai"); return; }
         nativeStopped = false;
@@ -605,7 +634,7 @@ public class ModRoomActivity extends Activity {
                     store.addMessage(roomId, "SISTEM", "system",
                             "Native gagal untuk " + speaker.name + ": " + res.error);
                     nativePaused = true;
-                    postStatus("Error pada " + speaker.name + ". Perbaiki lalu tekan ▶ Mulai untuk retry.");
+                    postStatus("Error pada " + speaker.name + ". Perbaiki lalu tap ▶ Mulai untuk retry.");
                     mainHandler.post(this::refresh);
                     while (nativePaused && !nativeStopped) sleepPoll();
                     continue;
@@ -640,18 +669,13 @@ public class ModRoomActivity extends Activity {
         mainHandler.post(() -> { if (statusView != null) statusView.setText(s); });
     }
 
-    // ---------- UI refresh (group chat) ----------
+    // ---------- UI refresh ----------
 
     private void refresh() {
         reload();
         if (room == null) return;
-        titleView.setText(room.title);
-
-        StringBuilder sub = new StringBuilder("Pilot");
-        for (ModStore.Agent a : members) sub.append(" • ").append(a.name);
-        if (moderator != null && indexOf(moderator) < 0) sub.append(" • ").append(moderator.name).append(" (mod)");
-        subtitleView.setText(sub.toString());
-
+        titleView.setText("Chat Rooms  •  " + room.title);
+        memberCountView.setText("👥 " + (members.size() + 1));
         String st = room.status + " • " + room.mode + " • ronde "
                 + Math.min(Math.max(1, room.curRound), room.maxRounds) + "/" + room.maxRounds
                 + (engineNative ? " • Native" : " • Relay");
@@ -663,58 +687,50 @@ public class ModRoomActivity extends Activity {
                 ? "(perintah utama kosong — tap untuk isi)" : room.mainTask);
         pinnedView.setTextColor(room.awaitingPilot == 1 ? Ui.WARN : Ui.TEXT);
 
-        if (modeQuickBtn != null) {
-            modeQuickBtn.setText("Mode: " + ("pilot".equals(room.mode) ? "Pilot" : "Auto"));
-        }
-        if (engineQuickBtn != null) {
-            engineQuickBtn.setText(engineNative ? "Mesin: Native" : "Mesin: Relay");
-        }
-
-        rebuildChips();
+        rebuildStack();
         rebuildActionBar();
         controlsBar.setVisibility(engineNative ? View.VISIBLE : View.GONE);
         refreshTranscript();
     }
 
-    private void rebuildChips() {
-        chipsBox.removeAllViews();
-        ModStore.Agent speaker = currentSpeaker();
-        TextView pilotChip = chip("Lu (Pilot)", true);
-        chipsBox.addView(pilotChip);
-        for (ModStore.Agent a : members) {
-            boolean isCurrent = speaker != null && speaker.id == a.id && !"done".equals(room.status);
-            boolean isMod = moderator != null && a.id == moderator.id;
-            TextView chip = chip((isCurrent ? "● " : "") + a.name + (isMod ? " 👑" : ""), isCurrent);
-            chip.setOnClickListener(v -> {
-                room.forcedId = a.id;
-                room.nextIdx = indexOf(a);
-                room.turnApproved = 1;
-                if ("mod".equals(room.status)) room.status = "live";
-                store.saveRoom(room);
-                refresh();
-                toast(a.name + " bicara berikutnya");
-            });
-            chipsBox.addView(chip);
+    private void rebuildStack() {
+        stackBox.removeAllViews();
+        List<ModStore.Agent> all = new ArrayList<>(members);
+        if (moderator != null && indexOf(moderator) < 0) all.add(moderator);
+        int shown = 0;
+        for (ModStore.Agent a : all) {
+            if (shown >= 4) break;
+            TextView av = new TextView(this);
+            av.setText(initials(a.name));
+            av.setTextColor(Color.WHITE);
+            av.setTextSize(12);
+            av.setTypeface(av.getTypeface(), Typeface.BOLD);
+            av.setGravity(Gravity.CENTER);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(colorFor(a));
+            av.setBackground(g);
+            int ad = Ui.dp(this, 34);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ad, ad);
+            if (shown > 0) lp.setMargins(-Ui.dp(this, 12), 0, 0, 0);
+            av.setLayoutParams(lp);
+            stackBox.addView(av);
+            shown++;
         }
-        if (moderator != null && indexOf(moderator) < 0) {
-            TextView chip = chip("👑 " + moderator.name + " (mod)", "mod".equals(room.status));
-            chipsBox.addView(chip);
+        if (all.size() > 4) {
+            TextView more = Ui.dim(this, " +" + (all.size() - 4));
+            stackBox.addView(more);
         }
     }
 
-    private TextView chip(String text, boolean active) {
-        TextView v = new TextView(this);
-        v.setText(text);
-        v.setTextSize(13);
-        v.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        v.setTextColor(active ? Color.WHITE : Ui.TEXT);
-        GradientDrawable g = Ui.rounded(active ? Ui.ACCENT : Ui.CARD2, 16, this);
-        v.setBackground(g);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, Ui.dp(this, 6), 0);
-        v.setLayoutParams(lp);
-        return v;
+    private static String initials(String s) {
+        if (s == null || s.trim().isEmpty()) return "?";
+        StringBuilder sb = new StringBuilder();
+        for (String w : s.trim().split("\\s+")) {
+            if (sb.length() >= 2) break;
+            sb.append(Character.toUpperCase(w.charAt(0)));
+        }
+        return sb.toString();
     }
 
     private void rebuildActionBar() {
@@ -725,7 +741,7 @@ public class ModRoomActivity extends Activity {
         ModStore.Agent speaker = currentSpeaker();
 
         if (done) {
-            TextView t = Ui.dim(this, "✅ Diskusi selesai — export transkrip pakai tombol Export di atas.");
+            TextView t = Ui.dim(this, "✅ Diskusi selesai — export transkrip lewat menu ⋮.");
             actionBar.addView(t);
             actionBar.setVisibility(View.VISIBLE);
             return;
@@ -734,15 +750,11 @@ public class ModRoomActivity extends Activity {
 
         if (gated()) {
             LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             TextView label = Ui.body(this, "Giliran " + speaker.name + " menunggu kamu");
-            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            label.setLayoutParams(lLp);
+            label.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(label);
             Button approve = Ui.primary(this, "Setujui");
-            approve.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             approve.setOnClickListener(v -> {
                 room.turnApproved = 1;
                 store.saveRoom(room);
@@ -759,7 +771,6 @@ public class ModRoomActivity extends Activity {
             actionBar.addView(row);
             actionBar.setVisibility(View.VISIBLE);
         } else if (!engineNative) {
-            // Relay: prompt preview + copy/open + paste reply row
             currentPrompt = buildPrompt(speaker, "mod".equals(room.status));
             TextView preview = Ui.dim(this, "Prompt untuk " + speaker.name + ":\n" + currentPrompt);
             preview.setMaxLines(4);
@@ -769,11 +780,9 @@ public class ModRoomActivity extends Activity {
             copyBtn.setOnClickListener(v -> copyAndOpen());
             actionBar.addView(copyBtn);
             LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             relayReplyField = Ui.field(this, "Tempel reply " + speaker.name + " dari Muse...", false);
-            LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            relayReplyField.setLayoutParams(rfLp);
+            relayReplyField.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(relayReplyField);
             Button saveBtn = Ui.primary(this, "Simpan");
             LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
@@ -785,15 +794,12 @@ public class ModRoomActivity extends Activity {
             actionBar.addView(row);
             actionBar.setVisibility(View.VISIBLE);
         } else {
-            // Native, not gated: slim status line (loop controls below)
             TextView t = Ui.dim(this, nativeRunning
-                    ? (nativeSending ? speaker.name + " sedang mengetik…" : "Loop native jalan — giliran " + speaker.name)
-                    : "Siap. Tap ▶ Mulai untuk menjalankan giliran " + speaker.name + ".");
+                    ? (nativeSending ? speaker.name + " sedang mengetik…" : "Loop jalan — giliran " + speaker.name)
+                    : "Siap. Tap ▶ Mulai untuk giliran " + speaker.name + ".");
             actionBar.addView(t);
             actionBar.setVisibility(View.VISIBLE);
-        }
-        if (currentSpeaker() != null && !gated() && engineNative) {
-            currentPrompt = buildPrompt(currentSpeaker(), "mod".equals(room.status));
+            currentPrompt = buildPrompt(speaker, "mod".equals(room.status));
         }
     }
 
@@ -808,28 +814,11 @@ public class ModRoomActivity extends Activity {
         }
         for (ModStore.Msg m : msgs) {
             if ("system".equals(m.kind)) {
-                LinearLayout row = new LinearLayout(this);
-                row.setGravity(Gravity.CENTER);
-                TextView pill = new TextView(this);
-                pill.setText(m.body);
-                pill.setTextColor(Ui.DIM);
-                pill.setTextSize(12);
-                pill.setBackground(Ui.rounded(Ui.CARD2, 12, this));
-                int pp = Ui.dp(this, 8);
-                pill.setPadding(pp, Ui.dp(this, 4), pp, Ui.dp(this, 4));
-                row.addView(pill);
-                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rp.setMargins(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-                row.setLayoutParams(rp);
-                messagesBox.addView(row);
+                messagesBox.addView(systemPill(m.body));
             } else if ("pilot".equals(m.kind)) {
-                messagesBox.addView(bubble(m, true, PILOT_COLOR, fmt));
+                messagesBox.addView(pilotBubble(m, fmt));
             } else {
-                ModStore.Agent a = agentByName(m.speaker);
-                int color = a != null ? colorFor(a)
-                        : ("moderator".equals(m.kind) ? Color.parseColor("#EAB308") : Ui.DIM);
-                messagesBox.addView(bubble(m, false, color, fmt));
+                messagesBox.addView(agentBubble(m, fmt));
             }
         }
         if (nativeSending) {
@@ -844,79 +833,143 @@ public class ModRoomActivity extends Activity {
         }
     }
 
+    private View systemPill(String body) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        TextView pill = new TextView(this);
+        pill.setText(body);
+        pill.setTextColor(Ui.DIM);
+        pill.setTextSize(12);
+        pill.setBackground(Ui.pillBg(Color.parseColor("#241D33"), this));
+        int pp = Ui.dp(this, 8);
+        pill.setPadding(pp, Ui.dp(this, 4), pp, Ui.dp(this, 4));
+        row.addView(pill);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.setMargins(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        row.setLayoutParams(rp);
+        return row;
+    }
+
+    private View pilotBubble(ModStore.Msg m, SimpleDateFormat fmt) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.END);
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable g = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.parseColor("#7C3AED"), Color.parseColor("#A855F7")});
+        g.setCornerRadius(Ui.dp(this, 18));
+        b.setBackground(g);
+        int pp = Ui.dp(this, 12);
+        b.setPadding(pp, pp, pp, Ui.dp(this, 8));
+        TextView body = Ui.body(this, m.body);
+        body.setTextColor(Color.WHITE);
+        body.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72));
+        b.addView(body);
+        TextView time = new TextView(this);
+        time.setText(fmt.format(new Date(m.ts)));
+        time.setTextColor(Color.parseColor("#DDD6FE"));
+        time.setTextSize(10);
+        time.setGravity(Gravity.END);
+        b.addView(time);
+        row.addView(b);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        row.setLayoutParams(rp);
+        return row;
+    }
+
+    private View agentBubble(ModStore.Msg m, SimpleDateFormat fmt) {
+        ModStore.Agent a = agentByName(m.speaker);
+        int color = a != null ? colorFor(a)
+                : ("moderator".equals(m.kind) ? Color.parseColor("#EAB308") : Ui.DIM);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        row.setLayoutParams(rp);
+
+        TextView av = new TextView(this);
+        av.setText(initials(m.speaker));
+        av.setTextColor(Color.WHITE);
+        av.setTextSize(14);
+        av.setTypeface(av.getTypeface(), Typeface.BOLD);
+        av.setGravity(Gravity.CENTER);
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(color);
+        av.setBackground(g);
+        int ad = Ui.dp(this, 42);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(ad, ad);
+        avLp.setMargins(0, Ui.dp(this, 2), Ui.dp(this, 10), 0);
+        av.setLayoutParams(avLp);
+        row.addView(av);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(m.speaker);
+        name.setTextColor(color);
+        name.setTextSize(15);
+        name.setTypeface(name.getTypeface(), Typeface.BOLD);
+        head.addView(name);
+        if (a != null) {
+            TextView badge = new TextView(this);
+            badge.setText("Division " + a.targetIdx + ("moderator".equals(m.kind) ? " · mod" : ""));
+            badge.setTextColor(Color.WHITE);
+            badge.setTextSize(10);
+            badge.setBackground(Ui.pillBg(Color.argb(70, Color.red(color), Color.green(color), Color.blue(color)), this));
+            int bp = Ui.dp(this, 6);
+            badge.setPadding(bp, Ui.dp(this, 2), bp, Ui.dp(this, 2));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.setMargins(Ui.dp(this, 8), 0, 0, 0);
+            badge.setLayoutParams(blp);
+            head.addView(badge);
+        }
+        TextView time = new TextView(this);
+        time.setText("  " + fmt.format(new Date(m.ts)));
+        time.setTextColor(Ui.DIM);
+        time.setTextSize(11);
+        head.addView(time);
+        col.addView(head);
+
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setBackground(Ui.rounded(Color.parseColor("#2A2438"), 18, this));
+        int pp = Ui.dp(this, 12);
+        bubble.setPadding(pp, pp, pp, pp);
+        TextView body = Ui.body(this, m.body);
+        body.setTextColor(Ui.TEXT);
+        body.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.68));
+        bubble.addView(body);
+        LinearLayout.LayoutParams bubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bubLp.setMargins(0, Ui.dp(this, 4), 0, 0);
+        bubble.setLayoutParams(bubLp);
+        col.addView(bubble);
+
+        row.addView(col);
+        return row;
+    }
+
     private ModStore.Agent agentByName(String name) {
         for (ModStore.Agent a : members) if (a.name.equals(name)) return a;
         if (moderator != null && moderator.name.equals(name)) return moderator;
         return null;
     }
 
-    private View bubble(ModStore.Msg m, boolean mine, int nameColor, SimpleDateFormat fmt) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(mine ? Gravity.END : Gravity.START);
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
-        row.setLayoutParams(rp);
-
-        int avatarSize = 36;
-        if (!mine) {
-            TextView av = new TextView(this);
-            av.setText(initials(m.speaker));
-            av.setTextColor(Color.WHITE);
-            av.setTextSize(13);
-            av.setTypeface(av.getTypeface(), Typeface.BOLD);
-            av.setGravity(Gravity.CENTER);
-            GradientDrawable g = new GradientDrawable();
-            g.setShape(GradientDrawable.OVAL);
-            g.setColor(nameColor);
-            av.setBackground(g);
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(
-                    Ui.dp(this, avatarSize), Ui.dp(this, avatarSize));
-            avLp.setMargins(0, 0, Ui.dp(this, 8), 0);
-            av.setLayoutParams(avLp);
-            row.addView(av);
-        }
-
-        LinearLayout b = new LinearLayout(this);
-        b.setOrientation(LinearLayout.VERTICAL);
-        int bg = mine ? Color.parseColor("#4C1D95") : Ui.CARD;
-        b.setBackground(Ui.rounded(bg, 16, this));
-        int pp = Ui.dp(this, 10);
-        b.setPadding(pp, pp, pp, pp);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        b.setLayoutParams(bLp);
-
-        TextView name = new TextView(this);
-        name.setText(mine ? "Lu (Pilot)" : m.speaker
-                + ("moderator".equals(m.kind) ? " · moderator" : ""));
-        name.setTextColor(mine ? PILOT_COLOR : nameColor);
-        name.setTextSize(13);
-        name.setTypeface(name.getTypeface(), Typeface.BOLD);
-        b.addView(name);
-
-        TextView body = Ui.body(this, m.body);
-        body.setTextColor(Ui.TEXT);
-        body.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72));
-        b.addView(body);
-
-        TextView time = new TextView(this);
-        time.setText(fmt.format(new Date(m.ts)));
-        time.setTextColor(Ui.DIM);
-        time.setTextSize(10);
-        time.setGravity(Gravity.END);
-        b.addView(time);
-
-        row.addView(b);
-        return row;
-    }
-
     private void exportTranscript() {
         List<ModStore.Msg> msgs = store.messages(roomId);
         if (msgs.isEmpty()) { toast("Transkrip masih kosong"); return; }
         StringBuilder sb = new StringBuilder();
-        sb.append("MUSE ROOM (relay) — ").append(room.title).append("\n");
+        sb.append("MUSE ROOM — ").append(room.title).append("\n");
         sb.append("Tugas utama: ").append(room.mainTask).append("\n");
         sb.append("Mode: ").append(room.mode).append(" • Status: ").append(room.status).append("\n\n");
         for (ModStore.Msg m : msgs) {

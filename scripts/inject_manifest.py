@@ -18,6 +18,7 @@ BLOCK = """
         <activity android:name="com.facebook.aura.mod.ModAgentActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.ModRoomListActivity" android:exported="false" />
         <activity android:name="com.facebook.aura.mod.ModRoomActivity" android:exported="false" />
+        <activity android:name="com.facebook.aura.mod.BroadcastActivity" android:exported="false" />
 """
 
 # aapt2 turns these (even empty) into isSplitRequired=true in the binary

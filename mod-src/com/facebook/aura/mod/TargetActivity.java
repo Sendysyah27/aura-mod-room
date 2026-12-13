@@ -19,6 +19,7 @@ public class TargetActivity extends Activity {
         super.onCreate(savedInstanceState);
         store = new ModStore(this);
         LinearLayout root = Ui.screen(this);
+        root.setBackground(Ui.gradientBg());
         root.addView(Ui.title(this, "Target Akun Muse (maks 5)"));
         root.addView(Ui.dim(this, "Tiap target = satu install Muse (asli / clone / clone1..clone3) dengan login-nya sendiri. "
                 + "Relay room membuka Muse pada package ini."));

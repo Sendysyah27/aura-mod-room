@@ -27,6 +27,7 @@ public class ModAgentActivity extends Activity {
         super.onCreate(savedInstanceState);
         store = new ModStore(this);
         LinearLayout root = Ui.screen(this);
+        root.setBackground(Ui.gradientBg());
         root.addView(Ui.title(this, "Agent"));
         root.addView(Ui.dim(this, "Tiap agent: nama, tugas/role tetap, dan target install Muse yang dipakai saat gilirannya relay."));
 

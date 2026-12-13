@@ -33,6 +33,7 @@ public class ModRoomListActivity extends Activity {
         super.onCreate(savedInstanceState);
         store = new ModStore(this);
         LinearLayout root = Ui.screen(this);
+        root.setBackground(Ui.gradientBg());
         root.addView(Ui.title(this, "Room Relay"));
         root.addView(Ui.dim(this, "Buat room: centang agent anggota, tugas utama, ronde, mode, moderator. "
                 + "Di dalam room, pilot me-relay prompt & reply antar Muse tiap agent."));
