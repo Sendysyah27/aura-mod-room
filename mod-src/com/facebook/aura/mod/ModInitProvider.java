@@ -7,6 +7,7 @@ import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -41,7 +42,10 @@ public class ModInitProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
         try {
-            Application app = (Application) getContext().getApplicationContext();
+            Context ctx = getContext().getApplicationContext();
+            SharedPreferences prefs = ctx.getSharedPreferences("aura_mod_prefs", Context.MODE_PRIVATE);
+            HatchBridge.preferAlwaysAllow = prefs.getBoolean("always_allow", false);
+            Application app = (Application) ctx;
             if (!registered) {
                 app.registerActivityLifecycleCallbacks(new PillCallbacks());
                 registered = true;
@@ -91,8 +95,11 @@ public class ModInitProvider extends ContentProvider {
         }
 
         private void showPillMenu(Activity a, TextView pill) {
+            SharedPreferences prefs = a.getSharedPreferences("aura_mod_prefs", Context.MODE_PRIVATE);
+            String always = prefs.getBoolean("always_allow", false) ? "ON" : "OFF";
             String[] items = {
                     "Muse Room Home",
+                    "Always Allow konektor: " + always + " (tap ganti)",
                     "Internal Settings (native)",
                     "MC Debug (native)",
                     "Sembunyikan pill",
@@ -104,11 +111,19 @@ public class ModInitProvider extends ContentProvider {
                             case 0:
                                 tryNavigate(a, a, MuseRoomScreenKey.INSTANCE, "Muse Room");
                                 break;
-                            case 1:
+                            case 1: {
+                                boolean next = !prefs.getBoolean("always_allow", false);
+                                prefs.edit().putBoolean("always_allow", next).apply();
+                                HatchBridge.preferAlwaysAllow = next;
+                                Toast.makeText(a, "Always Allow konektor: " + (next ? "ON" : "OFF"),
+                                        Toast.LENGTH_LONG).show();
+                                break;
+                            }
+                            case 2:
                                 tryNavigate(a, "com.facebook.aura.navigation.key.AuraInternalSettingsScreenKey",
                                         "Internal Settings");
                                 break;
-                            case 2:
+                            case 3:
                                 tryNavigate(a, "com.facebook.aura.navigation.key.AuraMCDebugScreenKey",
                                         "MC Debug");
                                 break;

@@ -40,6 +40,9 @@ public final class HatchBridge {
     private static Object cachedPermRepo;
     private static Object cachedPermSession;
 
+    /** When true, room auto-approve prefers the connector's persistent grant option. */
+    public static volatile boolean preferAlwaysAllow = false;
+
     private HatchBridge() { }
 
     // ---------- reflection helpers ----------
@@ -368,8 +371,13 @@ public final class HatchBridge {
                     boolean approveKind = kind.contains("approve") || kind.contains("allow")
                             || kind.contains("once");
                     if (!approveKind) continue;
-                    if (scope.isEmpty()) { chosen = o; break; }
-                    if (fallback == null) fallback = o;
+                    if (preferAlwaysAllow) {
+                        if (!scope.isEmpty()) { chosen = o; break; }
+                        if (fallback == null) fallback = o;
+                    } else {
+                        if (scope.isEmpty()) { chosen = o; break; }
+                        if (fallback == null) fallback = o;
+                    }
                 }
                 if (chosen == null) chosen = fallback;
                 if (chosen == null && !opts.isEmpty()) chosen = opts.get(0);

@@ -22,9 +22,11 @@ pat = (r'<activity android:exported="true" android:label="Muse Room" '
 s2, n = re.subn(pat,
     '<activity android:exported="false" android:name="com.facebook.aura.mod.ModMainActivity"/>',
     s, count=1, flags=re.S)
-assert n == 1, f'launcher block not found in {out}'
-p.write_text(s2)
-print(' launcher removed ->', out)
+if n:
+    p.write_text(s2)
+    print(' launcher removed ->', out)
+else:
+    print(' no launcher present (already clean) ->', out)
 PY
   cp .modwork/newdex/classes.dex ".modwork/repack/$OUT/classes7.dex"
   if ! apktool -JXmx2048M b ".modwork/repack/$OUT" -o ".modwork/repack/$OUT-unsigned.apk" > ".modwork/repack/$OUT.log" 2>&1; then
