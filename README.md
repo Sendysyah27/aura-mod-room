@@ -14,6 +14,9 @@ Yang dipatch di dex asli:
 - **Cap remembered accounts 5 → 25** (`AuraRememberedAccountsStore.writeAccounts`)
 - **Nav registry**: key `0x7f` → `MuseRoomEntryProvider` (`X/801.A0Z` + `A0n`), jadi Muse Room jadi destination di graph navigasi Compose Muse
 - **Subscription name gate**: `NeedsName` langsung `onNavigate` (lewati hold dialog)
+- **Connector default Ask → Allow**: `PermissionDefaultMode.fromWire` selalu `AUTO_ALLOW`
+  dan fallback `ConnectorPermissionMode.ASK → ALLOW`, jadi dropdown *Ask* di halaman
+  Permissions tidak muncul lagi (connector + web access + per-connector)
 - Permission auto-approve room-scoped via `HatchAgentPermissionsRepository.decideApproval`
   + toggle **Always Allow konektor** di menu pill: memilih opsi `alwaysScope`
   (grant permanen) ketimbang one-time saat kartu permission konektor muncul di room.

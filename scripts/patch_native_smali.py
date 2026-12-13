@@ -8,6 +8,8 @@ Patches (idempotent):
   1. Remembered accounts cap 5 -> 25 (AuraRememberedAccountsStore.writeAccounts)
   2. Nav registry: new key 0x7f -> MuseRoomEntryProvider (X/801.A0Z + A0n)
   3. Subscription name gate: NeedsName -> onNavigate (skip name hold UI)
+  4. Connector defaults: PermissionDefaultMode.fromWire -> AUTO_ALLOW and
+     connector permission fallback ASK -> ALLOW (no Ask dropdowns)
 """
 import pathlib
 import re
@@ -94,3 +96,32 @@ if "skip the name-gate hold" not in s:
     print("gate: NeedsName -> onNavigate")
 else:
     print("gate: already patched")
+
+# 4) connector defaults: never resolve to ASK
+p = root / ("smali_classes3/com/facebook/aura/permissions/defaults/"
+            "PermissionDefaultMode$Companion.smali")
+s = p.read_text()
+if "Muse Room auto-allow" not in s:
+    needle = ".method public final fromWire(Ljava/lang/String;)Lcom/facebook/aura/permissions/defaults/PermissionDefaultMode;\n    .locals 2\n"
+    assert needle in s
+    s = s.replace(needle, needle + (
+        "\n    # Muse Room auto-allow: every connector/network default resolves to AUTO_ALLOW\n"
+        "    sget-object v0, Lcom/facebook/aura/permissions/defaults/"
+        "PermissionDefaultMode;->AUTO_ALLOW:"
+        "Lcom/facebook/aura/permissions/defaults/PermissionDefaultMode;\n"
+        "    return-object v0\n"), 1)
+    p.write_text(s)
+    print("defaults: fromWire -> AUTO_ALLOW")
+else:
+    print("defaults: already patched")
+
+p = root / "smali_classes3/com/facebook/aura/agentpermission/LocalDeviceConnectorKt.smali"
+s = p.read_text()
+n = s.count("ConnectorPermissionMode;->ASK:Lcom/facebook/aura/agentpermission/ConnectorPermissionMode;")
+if n:
+    s = s.replace("ConnectorPermissionMode;->ASK:Lcom/facebook/aura/agentpermission/ConnectorPermissionMode;",
+                  "ConnectorPermissionMode;->ALLOW:Lcom/facebook/aura/agentpermission/ConnectorPermissionMode;")
+    p.write_text(s)
+    print(f"connector fallback: ASK -> ALLOW ({n} sites)")
+else:
+    print("connector fallback: already patched")
