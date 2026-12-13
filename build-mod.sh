@@ -81,8 +81,11 @@ for VAR in "${VARIANTS[@]}"; do
   if ! apktool b "$VW" -o "$WORK/$OUTNAME-unsigned.apk" >"$WORK/apktool-$OUTNAME.log" 2>&1; then
     echo "apktool build FAILED for $VAR:"; tail -20 "$WORK/apktool-$OUTNAME.log"; exit 1
   fi
-  "$ZIPALIGN" -f 4 "$WORK/$OUTNAME-unsigned.apk" "$WORK/$OUTNAME-aligned.apk"
+  # NOTE: $SDK/build-tools/zipalign on this machine is a no-op shim (copies only);
+  # use the bundled python aligner so STORED entries (arsc/libs) are really aligned.
+  python3 scripts/zipalign.py "$WORK/$OUTNAME-unsigned.apk" "$WORK/$OUTNAME-aligned.apk"
   "$APKSIGNER_BIN" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+    --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false \
     --out "dist/$OUTNAME.apk" "$WORK/$OUTNAME-aligned.apk"
   "$APKSIGNER_BIN" verify --print-certs "dist/$OUTNAME.apk" 2>/dev/null | head -1 || true
   "$BT/aapt2" dump badging "dist/$OUTNAME.apk" 2>/dev/null | head -1 || true
